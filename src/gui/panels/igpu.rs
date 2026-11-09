@@ -96,12 +96,22 @@ impl NativeGuiState {
         // Row 1: DPM Force Performance Level Selector
         fb.draw_card_thick(b1x, b1y, full_w, b1h, COL_BG_CARD_ALT, COL_BORDER, bdr);
         let cur_dpm = self.snap.igpu.dpm_level.clone();
+        let cfg_dpm = self
+            .snap
+            .config
+            .igpu_dpm_level
+            .clone()
+            .unwrap_or_else(|| "BIOS".to_string());
         let dpm_w = fb.measure_text_px(&cur_dpm, val_fpx, true, true);
         fb.draw_text_px(
             b1x + full_w - dpm_w - sc(14),
             b1y + sc(8),
             &cur_dpm,
-            COL_CYAN,
+            if self.snap.config.igpu_dpm_level.is_some() {
+                COL_CYAN
+            } else {
+                COL_EMERALD
+            },
             val_fpx,
             true,
             true,
@@ -127,10 +137,18 @@ impl NativeGuiState {
             ("profile_peak", "Peak"),
         ];
         let db_gap = sc(6);
-        let db_w = (full_w - sc(28) - 6 * db_gap) / 7;
+        let db_w = (full_w - sc(28) - 7 * db_gap) / 8;
         for (i, (id, lbl)) in levels.iter().enumerate() {
             let dx = b1x + sc(14) + (i as i32) * (db_w + db_gap);
-            let active = cur_dpm == *id;
+            let is_cfg = self.snap.config.igpu_dpm_level.as_deref() == Some(*id);
+            let is_live = cur_dpm == *id;
+            let (bg, bcol, tcol) = if is_cfg {
+                (0x1E293B, COL_CYAN, COL_CYAN)
+            } else if is_live {
+                (COL_BG_CARD, COL_EMERALD, COL_EMERALD)
+            } else {
+                (COL_BG_CARD, COL_BORDER, COL_TEXT_MAIN)
+            };
             self.draw_button_scaled(
                 fb,
                 dx,
@@ -139,18 +157,37 @@ impl NativeGuiState {
                 sc(28),
                 lbl,
                 box_btn_fpx,
-                if active { 0x1E293B } else { COL_BG_CARD },
-                if active { COL_CYAN } else { COL_BORDER },
-                if active { COL_CYAN } else { COL_TEXT_MAIN },
+                bg,
+                bcol,
+                tcol,
                 s,
                 UiAction::SetIgpuDpm(id),
             );
         }
+        let dpm_unset = self.snap.config.igpu_dpm_level.is_none();
+        let dx_bios = b1x + sc(14) + 7 * (db_w + db_gap);
+        self.draw_button_scaled(
+            fb,
+            dx_bios,
+            b1y + sc(40),
+            db_w,
+            sc(28),
+            "BIOS / Unset",
+            box_btn_fpx,
+            COL_BG_CARD,
+            if dpm_unset { COL_PURPLE } else { COL_BORDER },
+            if dpm_unset { COL_PURPLE } else { COL_TEXT_MUTED },
+            s,
+            UiAction::ResetIgpuDpm,
+        );
         fb.draw_text_fit(
             b1x + sc(14),
             b1y + sc(78),
             full_w - sc(28),
-            "Select 'Auto' for dynamic scaling, 'Low' for idle power saving, or 'High' to lock 2200 MHz SCLK",
+            &format!(
+                "Cfg: {}  •  Live: {}  (Cyan = saved in config.toml, Green = live sysfs only, BIOS / Unset = stop managing)",
+                cfg_dpm, cur_dpm
+            ),
             COL_TEXT_MUTED,
             box_sub_fpx,
             min_fpx,
@@ -165,7 +202,10 @@ impl NativeGuiState {
 
         // Box Left: iGPU Curve Optimizer
         fb.draw_card_thick(b1x, b2y, box_w, b2h, COL_BG_CARD_ALT, COL_BORDER, bdr);
-        let gfx_str = format!("{:+}", self.staged_gfx_co);
+        let gfx_str = self
+            .staged_gfx_co
+            .map(|v| format!("{:+}", v))
+            .unwrap_or_else(|| "BIOS".to_string());
         let gfx_w = fb.measure_text_px(&gfx_str, val_fpx, true, true);
         fb.draw_text_px(
             b1x + box_w - gfx_w - sc(14),
@@ -191,7 +231,25 @@ impl NativeGuiState {
             fb,
             b1x + sc(14),
             b2y + sc(40),
-            sc(32),
+            sc(52),
+            sc(26),
+            if self.staged_gfx_co.is_some() {
+                "ON"
+            } else {
+                "BIOS"
+            },
+            box_btn_fpx,
+            COL_BG_CARD,
+            COL_PURPLE,
+            COL_PURPLE,
+            s,
+            UiAction::ToggleGfxCo,
+        );
+        self.draw_button_scaled(
+            fb,
+            b1x + sc(72),
+            b2y + sc(40),
+            sc(30),
             sc(26),
             "-",
             box_btn_fpx,
@@ -203,11 +261,11 @@ impl NativeGuiState {
         );
         self.draw_slider(
             fb,
-            b1x + sc(54),
+            b1x + sc(108),
             b2y + sc(40),
-            box_w - sc(108),
+            box_w - sc(160),
             sc(26),
-            self.staged_gfx_co as i32,
+            self.staged_gfx_co.unwrap_or(0) as i32,
             -30,
             10,
             COL_PURPLE,
@@ -232,7 +290,7 @@ impl NativeGuiState {
             b1x + sc(14),
             b2y + sc(74),
             box_w - sc(28),
-            "Click Apply Live or Apply & Save to commit iGPU CO margin",
+            "Click Save Config to commit iGPU CO margin",
             COL_TEXT_MUTED,
             box_sub_fpx,
             min_fpx,

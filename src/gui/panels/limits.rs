@@ -66,8 +66,11 @@ impl NativeGuiState {
         let b1x = x + sc(16);
         let b1y = y + sc(44);
         fb.draw_card_thick(b1x, b1y, box_w, box_h, COL_BG_CARD_ALT, COL_BORDER, bdr);
-        let tctl_max = self.staged_tctl_max;
-        let tctl_str = format!("{} °C", tctl_max);
+        let tctl_max = self.staged_tctl_max.unwrap_or(90);
+        let tctl_str = self
+            .staged_tctl_max
+            .map(|v| format!("{} °C", v))
+            .unwrap_or_else(|| "BIOS".to_string());
         let tctl_w = fb.measure_text_px(&tctl_str, val_fpx, true, true);
         fb.draw_text_px(
             b1x + box_w - tctl_w - sc(14),
@@ -93,7 +96,25 @@ impl NativeGuiState {
             fb,
             b1x + sc(14),
             b1y + sc(40),
-            sc(34),
+            sc(52),
+            sc(26),
+            if self.staged_tctl_max.is_some() {
+                "ON"
+            } else {
+                "BIOS"
+            },
+            box_btn_fpx,
+            COL_BG_CARD,
+            COL_AMBER,
+            COL_AMBER,
+            s,
+            UiAction::ToggleTctlMax,
+        );
+        self.draw_button_scaled(
+            fb,
+            b1x + sc(72),
+            b1y + sc(40),
+            sc(32),
             sc(26),
             "-1",
             box_btn_fpx,
@@ -105,9 +126,9 @@ impl NativeGuiState {
         );
         self.draw_slider(
             fb,
-            b1x + sc(56),
+            b1x + sc(110),
             b1y + sc(40),
-            box_w - sc(112),
+            box_w - sc(164),
             sc(26),
             tctl_max as i32,
             45,
@@ -362,7 +383,7 @@ impl NativeGuiState {
             x + sc(16),
             py,
             w - sc(32),
-            "One-Click Hardware Profiles (Applies to SMU & Saves to config.toml)",
+            "One-Click Hardware Profiles (Saves to config.toml; Daemon Applies)",
             COL_TEXT_MAIN,
             fpx(17.5).min(row_cap(22.0)),
             min_fpx,
@@ -373,14 +394,14 @@ impl NativeGuiState {
         let presets = [
             (
                 "daily",
-                "1. Daily Validated (90°C / -10 All-Core)",
-                "Overnight stable baseline — eliminates [0x08000800] Data Fabric sync floods",
+                "1. Daily Validated (90°C TctlMax / BIOS Power / -10 CO)",
+                "Sets 90°C thermal limit + -10 all-core CO and clears PPT/TDC/EDC to BIOS defaults",
                 COL_EMERALD,
             ),
             (
                 "cppc_tiered",
                 "2. CPPC Preferred-Core Tiered (90°C / -10, -12, -15)",
-                "Gold #1 cores (4,6) at -10, Silver #3 (0) at -12, remaining cores at -15",
+                "Sets 90°C TctlMax + Gold cores at -10, Silver cores at -12, remaining at -15",
                 COL_GOLD,
             ),
             (
@@ -391,8 +412,8 @@ impl NativeGuiState {
             ),
             (
                 "stock",
-                "4. AMD Factory Stock Default (95°C / 142W / 0 CO)",
-                "Restores standard Ryzen 7 7700X factory voltage and PBO power limits",
+                "4. BIOS / Firmware Defaults (Stock)",
+                "Clears all managed limits, CO, P-State & iGPU settings (firmware defaults return on reboot)",
                 COL_TEXT_MUTED,
             ),
         ];
@@ -425,17 +446,32 @@ impl NativeGuiState {
                 false,
                 false,
             );
+            let btn_lbl = if *id == "stock" && self.pending_force_reset {
+                "Confirm Replace Damaged Config"
+            } else {
+                "Activate Profile"
+            };
+            let btn_w = if *id == "stock" && self.pending_force_reset {
+                sc(250)
+            } else {
+                sc(170)
+            };
+            let btn_col = if *id == "stock" && self.pending_force_reset {
+                COL_AMBER
+            } else {
+                *col
+            };
             self.draw_button_scaled(
                 fb,
                 px + sc(14),
                 pcard_y + sc(58),
-                sc(170),
+                btn_w,
                 sc(28),
-                "Activate Profile",
+                btn_lbl,
                 box_btn_fpx,
                 COL_BG_CARD,
-                *col,
-                *col,
+                btn_col,
+                btn_col,
                 s,
                 UiAction::Preset(id),
             );

@@ -2,7 +2,7 @@
 name = "cpu-adjust"
 version = "0.1.0"
 edition = "2021"
-description = "AMD Ryzen 7000 (Raphael) SMU Curve Optimizer, PBO, AMD P-State, & iGPU DPM control daemon, GUI, Web UI, and CLI"
+description = "AMD Ryzen 7000 (Raphael) SMU Curve Optimizer, PBO, AMD P-State, & iGPU DPM control daemon, native X11 GUI, TUI, and CLI"
 license = "GPL-2.0-only"
 
 [[bin]]

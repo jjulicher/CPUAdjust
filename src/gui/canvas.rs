@@ -176,13 +176,22 @@ pub struct TextBox {
 pub struct Framebuffer {
     pub width: usize,
     pub height: usize,
-    pub pixels: Vec<u32>,
+    pixels: Vec<u32>,
     pub text_boxes: Vec<TextBox>,
     cairo_surface: *mut CairoSurface,
     cairo_cr: *mut CairoContext,
 }
 
 impl Framebuffer {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    pub(crate) fn as_mut_byte_ptr(&mut self) -> *mut c_char {
+        self.flush();
+        self.pixels.as_mut_ptr() as *mut c_char
+    }
     pub fn new(width: usize, height: usize) -> Self {
         let mut pixels = vec![COL_BG_BASE; width * height];
         let mut cairo_surface = ptr::null_mut();
@@ -519,8 +528,10 @@ impl Framebuffer {
             self.draw_text_px(x, y, text, color, font_px, bold, mono);
             return w0;
         }
-        let min_px = min_font_px.min(font_px).max(8.0);
-        let mut eff_px = (font_px * (max_w as f64) / (w0.max(1) as f64)).clamp(min_px, font_px);
+        let min_px = min_font_px.max(6.0).min(font_px);
+        let mut eff_px = (font_px * (max_w as f64) / (w0.max(1) as f64))
+            .max(min_px)
+            .min(font_px);
         let mut w1 = self.measure_text_px(text, eff_px, bold, mono);
         while w1 > max_w && eff_px > min_px {
             eff_px = (eff_px - 0.35).max(min_px);

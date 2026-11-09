@@ -5,8 +5,6 @@ pub mod limits;
 pub mod pstate;
 pub mod smu_advanced;
 
-use crate::smu::{detect_board_name, detect_cpu_model_name, detect_num_cores};
-
 use super::canvas::{
     Framebuffer, COL_AMBER, COL_BG_BASE, COL_BG_CARD, COL_BG_INPUT, COL_BG_SIDEBAR, COL_BLUE,
     COL_BORDER, COL_CYAN, COL_EMERALD, COL_PURPLE, COL_ROSE, COL_TEXT_MAIN, COL_TEXT_MUTED,
@@ -62,7 +60,7 @@ impl NativeGuiState {
         let bdr = (s.round() as i32).max(1);
         let row_cap = |max_base: f32| -> f64 { (max_base * s).max(10.5) as f64 };
 
-        // 1. Left Sidebar (CoolerControl layout)
+        // 1. Left Sidebar
         let sb_w = sc(295);
         fb.fill_rect(0, 0, sb_w, win_h, COL_BG_SIDEBAR);
         fb.fill_rect(sb_w - bdr, 0, bdr, win_h, COL_BORDER);
@@ -162,7 +160,7 @@ impl NativeGuiState {
             .map(|p| p.tctl_limit_c)
             .filter(|&v| v > 0.0)
             .or_else(|| self.snap.config.tctl_max_c.map(|v| v as f32))
-            .unwrap_or(90.0);
+            .unwrap_or(95.0);
         let ppt = self
             .snap
             .pm_table
@@ -325,19 +323,21 @@ impl NativeGuiState {
         // Sidebar footer
         let foot_y = win_h - sc(44);
         fb.fill_rect(0, foot_y, sb_w, bdr, COL_BORDER);
-        let drv_col = if self.snap.drv_loaded {
+        let drv_col = if self.snap.drv_loaded && self.snap.from_daemon {
             COL_EMERALD
+        } else if self.snap.drv_loaded {
+            COL_AMBER
         } else {
             COL_ROSE
         };
         let dot_sz = sc(10);
         fb.fill_rect(sc(16), foot_y + sc(17), dot_sz, dot_sz, drv_col);
-        let smu_str = self
-            .snap
-            .smu_info
-            .as_ref()
-            .map(|i| format!("SMU v{} (drv {})", i.smu_version, i.drv_version))
-            .unwrap_or_else(|| "SMU Driver Offline".to_string());
+        let smu_str = match (&self.snap.smu_info, self.snap.from_daemon) {
+            (Some(i), true) => format!("Daemon + SMU v{}", i.smu_version),
+            (Some(i), false) => format!("Local SMU v{} (no daemon)", i.smu_version),
+            (None, true) => "Daemon Active (SMU offline)".to_string(),
+            (None, false) => "Daemon Offline".to_string(),
+        };
         fb.draw_text_fit(
             sc(32),
             foot_y + sc(13),
@@ -356,14 +356,14 @@ impl NativeGuiState {
         fb.fill_rect(main_x, 0, main_w, top_h, COL_BG_SIDEBAR);
         fb.fill_rect(main_x, top_h, main_w, bdr, COL_BORDER);
 
-        // Topbar Action & Zoom Controls
+        // Topbar Action & Zoom Controls (No Web UI or separate Apply Live buttons)
         let btn_y = sc(18);
         let btn_h = sc(34);
         let btn_fpx = fpx(13.0).min(row_cap(19.0));
 
         self.draw_button_scaled(
             fb,
-            win_w - sc(652),
+            win_w - sc(418),
             btn_y,
             sc(40),
             btn_h,
@@ -378,7 +378,7 @@ impl NativeGuiState {
         let zoom_pct = format!("{}%", (self.font_zoom * 100.0).round() as i32);
         self.draw_button_scaled(
             fb,
-            win_w - sc(606),
+            win_w - sc(372),
             btn_y,
             sc(58),
             btn_h,
@@ -392,7 +392,7 @@ impl NativeGuiState {
         );
         self.draw_button_scaled(
             fb,
-            win_w - sc(542),
+            win_w - sc(308),
             btn_y,
             sc(40),
             btn_h,
@@ -405,19 +405,33 @@ impl NativeGuiState {
             UiAction::ZoomIn,
         );
 
-        let sync_txt = if self.has_staged_edits {
-            "Staged Edits"
+        let effective_mtime = if self.snap.from_daemon
+            && crate::server::paths_match(&self.snap.config_path, &self.config_path)
+        {
+            self.last_saved_mtime_ms.max(self.snap.config_mtime_ms)
         } else {
-            "SMU Synced"
+            self.snap.config_mtime_ms
         };
-        let sync_col = if self.has_staged_edits {
-            COL_AMBER
+        let (apply_code, _) = self.snap.apply_state_summary(effective_mtime);
+        let (sync_txt, sync_col) = if self.sticky_local_error.is_some() {
+            ("Save Error", COL_ROSE)
+        } else if self.snap.from_daemon
+            && !crate::server::paths_match(&self.snap.config_path, &self.config_path)
+        {
+            ("Path Mismatch", COL_ROSE)
+        } else if self.has_staged_edits {
+            ("Unsaved Edits", COL_AMBER)
         } else {
-            COL_EMERALD
+            match apply_code {
+                "error" => ("Daemon Error", COL_ROSE),
+                "pending" => ("Applying...", COL_AMBER),
+                "offline" => ("Daemon Offline", COL_AMBER),
+                _ => ("Applied OK", COL_EMERALD),
+            }
         };
-        let sync_w = sc(108);
-        let sync_x = win_w - sc(652) - sync_w - sc(10);
-        let title_right_limit = if sync_x > main_x + sc(310) {
+        let sync_w = sc(136);
+        let sync_x = win_w - sc(418) - sync_w - sc(10);
+        let title_right_limit = if sync_x > main_x + sc(260) {
             fb.draw_card_thick(sync_x, sc(20), sync_w, sc(30), COL_BG_CARD, sync_col, bdr);
             let sync_pad = sc(8).max(4);
             let sync_max_tw = (sync_w - 2 * sync_pad).max(10);
@@ -436,16 +450,17 @@ impl NativeGuiState {
             );
             sync_x - sc(12)
         } else {
-            win_w - sc(664)
+            win_w - sc(430)
         };
 
-        let num_cores = self.snap.cores.len().max(detect_num_cores());
-        let cpu_title = format!("{} (Raphael)", detect_cpu_model_name());
+        let num_cores = self.snap.cores.len().max(1);
+        let cpu_title = format!("{} (Raphael)", self.snap.cpu_name);
         let board_sub = format!(
-            "{}  •  {} Cores / {} Threads",
-            detect_board_name(),
+            "{}  •  {}C/{}T  •  {}",
+            self.snap.board_name,
             num_cores,
-            num_cores * 2
+            num_cores * 2,
+            self.config_path.display()
         );
         let title_max_w = (title_right_limit - (main_x + sc(22))).max(sc(140));
         fb.draw_text_fit(
@@ -473,25 +488,11 @@ impl NativeGuiState {
 
         self.draw_button_scaled(
             fb,
-            win_w - sc(490),
+            win_w - sc(258),
             btn_y,
-            sc(122),
+            sc(104),
             btn_h,
-            "Web UI (11988)",
-            btn_fpx,
-            COL_BG_CARD,
-            COL_CYAN,
-            COL_CYAN,
-            s,
-            UiAction::OpenWebUi,
-        );
-        self.draw_button_scaled(
-            fb,
-            win_w - sc(358),
-            btn_y,
-            sc(102),
-            btn_h,
-            "Reload SMU",
+            "Reload",
             btn_fpx,
             COL_BG_CARD,
             COL_BORDER,
@@ -501,25 +502,11 @@ impl NativeGuiState {
         );
         self.draw_button_scaled(
             fb,
-            win_w - sc(246),
+            win_w - sc(144),
             btn_y,
-            sc(104),
+            sc(128),
             btn_h,
-            "Apply Live",
-            btn_fpx,
-            0x0F2922,
-            COL_EMERALD,
-            COL_EMERALD,
-            s,
-            UiAction::ApplyLive,
-        );
-        self.draw_button_scaled(
-            fb,
-            win_w - sc(132),
-            btn_y,
-            sc(116),
-            btn_h,
-            "Apply & Save",
+            "Save Config",
             btn_fpx,
             COL_BLUE,
             COL_CYAN,
@@ -686,9 +673,24 @@ impl NativeGuiState {
 
         // KPI 4: Curve Optimizer Summary
         let k4_x = k3_x + kpi_w + kpi_gap;
-        let min_co = self.snap.cores.iter().map(|c| c.live_co).min().unwrap_or(-10);
-        let max_co = self.snap.cores.iter().map(|c| c.live_co).max().unwrap_or(-10);
-        let co_summary = if min_co == max_co {
+        let any_live_co = self.snap.cores.iter().any(|c| c.live_co_opt.is_some());
+        let min_co = self
+            .snap
+            .cores
+            .iter()
+            .filter_map(|c| c.live_co_opt)
+            .min()
+            .unwrap_or(0);
+        let max_co = self
+            .snap
+            .cores
+            .iter()
+            .filter_map(|c| c.live_co_opt)
+            .max()
+            .unwrap_or(0);
+        let co_summary = if !any_live_co {
+            "n/a".to_string()
+        } else if min_co == max_co {
             format!("All {:+}", min_co)
         } else {
             format!("{:+} .. {:+}", min_co, max_co)
@@ -716,15 +718,20 @@ impl NativeGuiState {
             true,
             true,
         );
+        let co_sub = if any_live_co {
+            format!(
+                "~{:+} mV  |  Poll {}s",
+                min_co * 4,
+                self.snap.config.poll_interval_secs
+            )
+        } else {
+            format!("n/a  |  Poll {}s", self.snap.config.poll_interval_secs)
+        };
         fb.draw_text_fit(
             k4_x + sc(14),
             kpi_y + sc(60),
             kpi_inner_w,
-            &format!(
-                "~{:+} mV  |  Poll {}s",
-                min_co * 4,
-                self.snap.config.poll_interval_secs
-            ),
+            &co_sub,
             COL_TEXT_MUTED,
             kpi_sub_fpx,
             min_fpx,
@@ -771,7 +778,7 @@ impl NativeGuiState {
         } else {
             COL_CYAN
         };
-        let hint = "Keys: [1-5] Sub-Panels  [+/-] Zoom  [L] Apply Live  [A] Save  [Q] Quit";
+        let hint = "Keys: [1-5] Sub-Panels  [+/-] Zoom  [A/S] Save Config (Daemon Applies)  [R] Reload  [Q] Quit";
         let hint_fpx = (12.0 * s as f64).max(9.5);
         let hint_w = fb.measure_text_px(hint, hint_fpx, false, false);
         let msg_max_w = if main_w - hint_w - sc(44) > sc(340) {
@@ -800,6 +807,5 @@ impl NativeGuiState {
             true,
             false,
         );
-        fb.flush();
     }
 }

@@ -3,417 +3,657 @@ mod gui;
 mod server;
 mod smu;
 mod tui;
-mod web_ui;
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use config::{CpuAdjustConfig, DEFAULT_CONFIG_PATH};
-use server::{start_http_server, BackendClient, DaemonSharedState, DEFAULT_HTTP_ADDR};
+use config::{ConfigLoadError, CpuAdjustConfig, DEFAULT_CONFIG_PATH};
+use server::{
+    file_mtime_ms, paths_match, start_daemon_background_services, validate_loopback_bind_addr,
+    BackendClient, DEFAULT_HTTP_ADDR,
+};
 use smu::{
-    detect_board_name, detect_cpu_model_name, detect_num_cores, is_effective_root,
-    read_amd_pstate_telemetry, read_board_telemetry, read_core_topologies, read_cpu_temp_c,
-    read_igpu_telemetry, set_amd_pstate_boost, set_amd_pstate_dynamic_epp, set_amd_pstate_epp,
-    set_amd_pstate_freq_limits_mhz, set_amd_pstate_governor, set_igpu_dpm_level, RyzenSmu,
-    DEFAULT_EDC_LIMIT_A, DEFAULT_PPT_LIMIT_W, DEFAULT_TCTL_MAX_C, DEFAULT_TDC_LIMIT_A,
+    apply_config, is_effective_root, validate_config_topology, DirectApplyLockOutcome, RyzenSmu,
 };
 
 fn print_usage() {
     println!(
         "\
-cpu-adjust — AMD Ryzen 7000 (Raphael) SMU Curve Optimizer, P-State, iGPU & Thermal Daemon
+cpu-adjust — AMD Ryzen 7000 (Raphael) SMU Curve Optimizer, P-State, iGPU & Thermal Control
 
 USAGE:
     cpu-adjust [--config <path>] <COMMAND> [ARGS]
 
+DEFAULT CONFIG:
+    {DEFAULT_CONFIG_PATH}
+
 COMMANDS:
-    gui [--web] [--scale <N>]   Launch Native Rust X11 Desktop GUI (or --web for chromeless Web App window)
+    gui [--scale <N>]           Launch Native Rust X11 Desktop GUI (writes config; daemon applies)
     tui                         Launch interactive terminal UI dashboard
-    serve [addr:port]           Run CoolerControl-style Web UI & REST API server (default 127.0.0.1:11988)
-    status                      Show SMU firmware, CPPC core rankings, live CO offsets, P-State, and iGPU status
-    apply                       Load ryzen_smu if needed and apply saved voltages/limits from config.toml
-    save                        Read current live per-core CO offsets from SMU and save to config.toml
-    preset <name>               Apply preset (daily, cppc_tiered, eco_88w, stock) and save to config.toml
-    set-all <margin>            Set all-core CO margin (e.g. -10) in SMU and save to config.toml
-    set-core <core_id> <margin> Set CO margin for physical core 0..N-1 (e.g. set-core 1 -20) and save
-    set-cores <c0,c1,...>       Set all cores' CO margins (comma-separated) and save to config.toml
-    set-temp <temp_c>           Set TctlMax thermal limit in °C (45..95, e.g. 90) and save to config.toml
+    status                      Show SMU firmware, CPPC core rankings, live CO offsets, P-State, and daemon apply status
+    apply                       Apply saved configuration from config.toml (root when daemon offline; daemon applies automatically)
+    save                        Read current live per-core CO offsets from verified SMU (root only) and save to config.toml
+    preset <name> [--force]     Save preset to config.toml (--force replaces a damaged/unparseable config):
+                                  daily       : TctlMax 90°C + all-core -10 CO
+                                  cppc_tiered : TctlMax 90°C + CPPC-tiered per-core CO (-10/-15/-20)
+                                  eco_88w     : 88W PPT / 75A TDC / 150A EDC / 85°C TctlMax + all-core -10 CO
+                                  stock       : Clear all managed SMU, CO, P-State & iGPU settings (return to BIOS on reboot)
+    set-all <margin>            Set uniform all-core CO margin (-50..10, e.g. -10) in config.toml
+    set-core <core_id> <margin> Set sparse CO margin for physical core 0..N-1 (e.g. set-core 1 -20) in config.toml
+    set-cores <c0,c1,...>       Set all cores' CO margins (comma-separated) in config.toml
+    set-temp <temp_c>           Set TctlMax thermal limit in °C (45..95, e.g. 90) in config.toml
     set-epp <profile>           Set AMD P-State EPP (performance, balance_performance, balance_power, power)
     set-igpu-dpm <level>        Set Raphael iGPU DPM level (auto, low, high, profile_standard, profile_peak)
-    set-gfx-co <margin>         Set Raphael iGPU Curve Optimizer offset (-30..10) and save to config.toml
-    set-soc-limits <tdc> <edc>  Set SoC TDC and EDC current limits in Amps and save to config.toml
-    set-scalar <1..10>          Set PBO FIT Scalar (1x..10x) and save to config.toml
-    daemon                      Run startup daemon: restore voltages, host Web UI/API (127.0.0.1:11988), & monitor
+    set-gfx-co <margin>         Set Raphael iGPU Curve Optimizer offset (-30..10) in config.toml
+    set-soc-limits <tdc> <edc>  Set SoC TDC (10..80 A) and EDC (15..120 A) current limits in config.toml
+    set-scalar <1..10>          Set PBO FIT Scalar (1x..10x) in config.toml
+    daemon                      Run root daemon: watch config.toml, apply to SMU, and serve read-only loopback status
 "
     );
 }
 
-fn load_or_init_config(smu: &RyzenSmu, config_path: &Path) -> Result<CpuAdjustConfig, String> {
-    if config_path.exists() {
-        CpuAdjustConfig::load_from_path(config_path)
-    } else {
-        let mut cfg = CpuAdjustConfig::default();
-        if let Ok(live_margins) = smu.get_all_core_co_margins() {
-            cfg.core_offsets = live_margins;
-        }
-        cfg.save_to_path(config_path)?;
-        println!(
-            "[cpu-adjust] Initialized {} from live SMU offsets: {:?}",
-            config_path.display(),
-            cfg.core_offsets
-        );
-        Ok(cfg)
-    }
+fn daemon_addr() -> String {
+    env::var("CPU_ADJUST_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string())
 }
 
-fn apply_config(smu: &RyzenSmu, cfg: &CpuAdjustConfig) -> Result<(), String> {
-    let info = smu.read_info()?;
-    println!(
-        "[cpu-adjust] Connected to ryzen_smu v{} (SMU FW v{}, Codename {}, MP1 IF v{})",
-        info.drv_version, info.smu_version, info.codename, info.mp1_if_version
-    );
-
-    let temp_c = cfg.tctl_max_c.unwrap_or(DEFAULT_TCTL_MAX_C);
-    smu.set_tctl_max(temp_c)?;
-    println!("[cpu-adjust] Applied TctlMax thermal limit: {}°C", temp_c);
-
-    let ppt_w = cfg.ppt_limit_w.unwrap_or(DEFAULT_PPT_LIMIT_W);
-    smu.set_ppt_limit_watts(ppt_w)?;
-    println!("[cpu-adjust] Applied PPT fast limit: {} W", ppt_w);
-
-    let tdc_a = cfg.tdc_limit_a.unwrap_or(DEFAULT_TDC_LIMIT_A);
-    smu.set_tdc_limit_amps(tdc_a)?;
-    println!("[cpu-adjust] Applied TDC VDD limit: {} A", tdc_a);
-
-    let edc_a = cfg.edc_limit_a.unwrap_or(DEFAULT_EDC_LIMIT_A);
-    smu.set_edc_limit_amps(edc_a)?;
-    println!("[cpu-adjust] Applied EDC VDD limit: {} A", edc_a);
-
-    let num_cores = detect_num_cores().min(cfg.core_offsets.len());
-    for core_idx in 0..num_cores {
-        let margin = cfg.core_offsets[core_idx];
-        let verified = smu.set_core_co_margin(core_idx as u8, margin)?;
-        println!(
-            "[cpu-adjust] Core {}: applied Curve Optimizer offset {:+} (verified readback: {:+})",
-            core_idx, margin, verified
-        );
-    }
-
-    // Optional SMU Advanced settings
-    if let Some(gfx_co) = cfg.gfx_co_margin {
-        if let Ok(v) = smu.set_gfx_co_margin(gfx_co) {
-            println!("[cpu-adjust] Applied iGPU Curve Optimizer offset: {:+}", v);
+/// Extracts `--config <path>`, `-c <path>`, or `--config=<path>` from any position in `raw_args`,
+/// returning `(config_path, remaining_args)`.
+fn parse_cli_args(raw_args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
+    let mut config_path = PathBuf::from(DEFAULT_CONFIG_PATH);
+    let mut filtered = Vec::with_capacity(raw_args.len());
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--config" || arg == "-c" {
+            if i + 1 >= raw_args.len() || raw_args[i + 1].is_empty() {
+                return Err("Missing configuration file path after --config".to_string());
+            }
+            config_path = PathBuf::from(&raw_args[i + 1]);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--config=") {
+            if val.is_empty() {
+                return Err("Missing configuration file path after --config=".to_string());
+            }
+            config_path = PathBuf::from(val);
+            i += 1;
+        } else {
+            filtered.push(arg.clone());
+            i += 1;
         }
     }
-    if let Some(tdc_soc) = cfg.tdc_soc_limit_a {
-        if smu.set_tdc_soc_limit_amps(tdc_soc).is_ok() {
-            println!("[cpu-adjust] Applied TDC_SOC limit: {} A", tdc_soc);
-        }
-    }
-    if let Some(edc_soc) = cfg.edc_soc_limit_a {
-        if smu.set_edc_soc_limit_amps(edc_soc).is_ok() {
-            println!("[cpu-adjust] Applied EDC_SOC limit: {} A", edc_soc);
-        }
-    }
-    if let Some(scalar) = cfg.pbo_scalar {
-        if smu.set_pbo_scalar(scalar).is_ok() {
-            println!("[cpu-adjust] Applied PBO FIT Scalar: {}x", scalar);
-        }
-    }
-    if let Some(ramp) = cfg.prochot_ramp_ms {
-        if smu.set_prochot_deassertion_ramp(ramp).is_ok() {
-            println!("[cpu-adjust] Applied PROCHOT deassertion ramp: {} ms", ramp);
-        }
-    }
+    Ok((config_path, filtered))
+}
 
-    // Optional AMD P-State settings
-    if let Some(ref epp) = cfg.pstate_epp {
-        if set_amd_pstate_epp(epp).is_ok() {
-            println!("[cpu-adjust] Applied AMD P-State EPP: {}", epp);
+/// Validates and extracts optional `--scale <N>` / `-s <N>` / `--scale=<N>` arguments for the GUI.
+fn parse_gui_scale_args(args: &[String]) -> Result<Option<String>, String> {
+    let mut scale_opt = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--scale" || arg == "-s" {
+            if i + 1 >= args.len() {
+                return Err(
+                    "Missing scale value after --scale. Usage: cpu-adjust gui [--scale <N>]"
+                        .to_string(),
+                );
+            }
+            let val = &args[i + 1];
+            let parsed: f64 = val
+                .parse()
+                .map_err(|_| format!("Invalid GUI scale factor '{}'", val))?;
+            if !(0.75..=4.0).contains(&parsed) {
+                return Err(format!(
+                    "GUI scale factor {} is outside allowed range [0.75, 4.0]",
+                    parsed
+                ));
+            }
+            scale_opt = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--scale=") {
+            if val.is_empty() {
+                return Err(
+                    "Missing scale value after --scale=. Usage: cpu-adjust gui [--scale <N>]"
+                        .to_string(),
+                );
+            }
+            let parsed: f64 = val
+                .parse()
+                .map_err(|_| format!("Invalid GUI scale factor '{}'", val))?;
+            if !(0.75..=4.0).contains(&parsed) {
+                return Err(format!(
+                    "GUI scale factor {} is outside allowed range [0.75, 4.0]",
+                    parsed
+                ));
+            }
+            scale_opt = Some(val.to_string());
+            i += 1;
+        } else {
+            return Err(format!(
+                "Unknown gui option '{}'. Usage: cpu-adjust gui [--scale <N>]",
+                arg
+            ));
         }
     }
-    if let Some(ref gov) = cfg.pstate_governor {
-        if set_amd_pstate_governor(gov).is_ok() {
-            println!("[cpu-adjust] Applied CPUFreq Governor: {}", gov);
-        }
-    }
-    if cfg.scaling_min_freq_mhz.is_some() || cfg.scaling_max_freq_mhz.is_some() {
-        let _ = set_amd_pstate_freq_limits_mhz(cfg.scaling_min_freq_mhz, cfg.scaling_max_freq_mhz);
-    }
-    if let Some(boost) = cfg.cpu_boost {
-        let _ = set_amd_pstate_boost(boost);
-    }
-    if let Some(dyn_epp) = cfg.dynamic_epp {
-        let _ = set_amd_pstate_dynamic_epp(dyn_epp);
-    }
+    Ok(scale_opt)
+}
 
-    // Optional Raphael iGPU DPM level
-    if let Some(ref dpm) = cfg.igpu_dpm_level {
-        if set_igpu_dpm_level(dpm).is_ok() {
-            println!("[cpu-adjust] Applied Raphael iGPU DPM level: {}", dpm);
-        }
+fn ensure_exact_args(args: &[String], expected_len: usize, usage: &str) -> Result<(), String> {
+    if args.len() < expected_len {
+        return Err(format!("Usage: {}", usage));
     }
-
+    if args.len() > expected_len {
+        return Err(format!(
+            "Unexpected extra argument '{}'. Usage: {}",
+            args[expected_len], usage
+        ));
+    }
     Ok(())
 }
 
+/// Post-save notification and root direct-apply helper (Design Decision 3: root direct-apply is
+/// gated exclusively by `/run/cpu-adjust/daemon.lock`, never by HTTP probing).
+fn finish_config_save(
+    smu: &RyzenSmu,
+    config_path: &Path,
+    saved_cfg: &CpuAdjustConfig,
+    description: &str,
+) -> Result<(), String> {
+    let addr = daemon_addr();
+    let client = BackendClient::new(&addr, smu.clone(), config_path);
+
+    if is_effective_root() {
+        // Design Decision 3 (#7, #24) & Round 5 Fix 3 (#3): root direct-apply is allowed ONLY when
+        // we can acquire `/run/cpu-adjust/daemon.lock`, proving no daemon is running.
+        match smu.acquire_direct_apply_lock() {
+            DirectApplyLockOutcome::Acquired(_direct_lock) => {
+                let res = apply_config(smu, saved_cfg);
+                if res.is_ok() {
+                    if res.warnings.is_empty() {
+                        println!(
+                            "[cpu-adjust] Saved {} to {} and applied directly as root (daemon is not running).",
+                            description,
+                            config_path.display()
+                        );
+                    } else {
+                        println!(
+                            "[cpu-adjust] Saved {} to {} and applied directly as root ({}).",
+                            description,
+                            config_path.display(),
+                            res.warnings.join("; ")
+                        );
+                    }
+                    return Ok(());
+                } else {
+                    return Err(format!(
+                        "Saved {} to {}, but hardware apply reported errors: {}",
+                        description,
+                        config_path.display(),
+                        res.summary()
+                    ));
+                }
+            }
+            DirectApplyLockOutcome::BusyDirectApply(reason) => {
+                println!(
+                    "[cpu-adjust] Saved {} to {} ({}; run 'sudo cpu-adjust apply' or start cpu-adjust.service if needed).",
+                    description,
+                    config_path.display(),
+                    reason
+                );
+                return Ok(());
+            }
+            DirectApplyLockOutcome::DaemonRunning | DirectApplyLockOutcome::Unprivileged => {}
+        }
+
+        // Daemon holds daemon.lock: check if the daemon is watching a different config path.
+        if let Some(snap) = client.fetch_daemon_snapshot() {
+            if !paths_match(&snap.config_path, config_path) {
+                eprintln!(
+                    "[cpu-adjust] Warning: daemon watches {}, you are editing {}",
+                    snap.config_path.display(),
+                    config_path.display()
+                );
+                println!(
+                    "[cpu-adjust] Saved {} to {} (note: running daemon watches {}, so this file was not auto-applied by the daemon).",
+                    description,
+                    config_path.display(),
+                    snap.config_path.display()
+                );
+                return Ok(());
+            }
+        }
+        println!(
+            "[cpu-adjust] Saved {} to {} — running cpu-adjust daemon will apply changes automatically.",
+            description,
+            config_path.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(snap) = client.fetch_daemon_snapshot() {
+        if !paths_match(&snap.config_path, config_path) {
+            eprintln!(
+                "[cpu-adjust] Warning: daemon watches {}, you are editing {}",
+                snap.config_path.display(),
+                config_path.display()
+            );
+            println!(
+                "[cpu-adjust] Saved {} to {} (note: running daemon watches {}, so this file was not auto-applied by the daemon).",
+                description,
+                config_path.display(),
+                snap.config_path.display()
+            );
+            return Ok(());
+        }
+        println!(
+            "[cpu-adjust] Saved {} to {} — cpu-adjust daemon ({}) will apply changes automatically.",
+            description,
+            config_path.display(),
+            addr
+        );
+        return Ok(());
+    }
+
+    if let Some(untrusted_err) = client.untrusted_listener_error() {
+        eprintln!("[cpu-adjust] Warning: {}", untrusted_err);
+    }
+
+    println!(
+        "[cpu-adjust] Saved {} to {} — daemon is not running; changes will apply when cpu-adjust.service starts.",
+        description,
+        config_path.display()
+    );
+    Ok(())
+}
+
+/// Shared config writer used by CLI `set-*` and `preset` subcommands.
+/// Loads -> modifies -> validates -> saves `config_path` under an exclusive `flock`.
+fn modify_and_save_config<F>(
+    smu: &RyzenSmu,
+    config_path: &Path,
+    description: &str,
+    mutate: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut CpuAdjustConfig) -> Result<(), String>,
+{
+    let saved_cfg = CpuAdjustConfig::update_file(config_path, mutate)?;
+    finish_config_save(smu, config_path, &saved_cfg, description)
+}
+
 fn cmd_status(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
-    let cpu_model = detect_cpu_model_name();
-    let board_name = detect_board_name();
-    if !is_effective_root() {
-        let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), config_path);
-        let snap = client.fetch_snapshot();
-        if !snap.drv_loaded {
-            return Err("ryzen_smu driver is not loaded (run with sudo or start cpu-adjust.service)".to_string());
-        }
-        let info = snap.smu_info.as_ref();
-        println!("=== AMD Ryzen SMU & CPU Voltage Status ===");
-        println!("CPU Model      : {} ({} Physical Cores)", cpu_model, snap.cores.len());
-        println!("Motherboard    : {}", board_name);
-        println!(
-            "Driver Version : {}",
-            info.map(|i| i.drv_version.as_str()).unwrap_or("0.1.7")
+    let addr = daemon_addr();
+    let client = BackendClient::new(&addr, smu.clone(), config_path);
+    let snap = client.fetch_snapshot();
+    if let Some(untrusted_err) = client.untrusted_listener_error() {
+        eprintln!("[cpu-adjust] Warning: {}", untrusted_err);
+    }
+
+    let path_mismatch = snap.from_daemon && !paths_match(&snap.config_path, config_path);
+    if path_mismatch {
+        eprintln!(
+            "[cpu-adjust] Warning: daemon watches {}, you are viewing local config {}",
+            snap.config_path.display(),
+            config_path.display()
         );
+    }
+
+    let local_cfg_res = if config_path.exists() {
+        Some(CpuAdjustConfig::load_from_path(config_path))
+    } else {
+        None
+    };
+
+    let info = snap.smu_info.as_ref();
+    let drv_ver_str = if let Some(i) = info {
+        i.drv_version.as_str()
+    } else if snap.drv_loaded {
+        "loaded"
+    } else {
+        "not loaded"
+    };
+
+    println!("=== AMD Ryzen SMU & CPU Voltage Status ===");
+    println!(
+        "CPU Model      : {} ({} Physical Cores)",
+        snap.cpu_name,
+        snap.cores.len()
+    );
+    println!("Motherboard    : {}", snap.board_name);
+    println!("Driver Version : {}", drv_ver_str);
+    println!(
+        "SMU Firmware   : {}",
+        info.map(|i| i.smu_version.as_str()).unwrap_or("-")
+    );
+    println!(
+        "AMD P-State    : {} ({}, EPP: {}, Gov: {}, Boost: {})",
+        snap.pstate.scaling_driver,
+        snap.pstate.status,
+        snap.pstate.epp,
+        snap.pstate.scaling_governor,
+        if snap.pstate.boost_enabled.unwrap_or(true) {
+            "ON"
+        } else {
+            "OFF"
+        }
+    );
+    if snap.igpu.active {
         println!(
-            "SMU Firmware   : {}",
-            info.map(|i| i.smu_version.as_str()).unwrap_or("-")
+            "Raphael iGPU   : {} (DPM: {}, SCLK: {} MHz, Temp: {:.1}°C)",
+            snap.igpu.card_name,
+            snap.igpu.dpm_level,
+            snap.igpu.sclk_mhz.unwrap_or(0),
+            snap.igpu.temp_c.unwrap_or(0.0)
         );
+    }
+    if let Some(temp) = snap
+        .board
+        .tctl_c
+        .or_else(|| snap.pm_table.as_ref().map(|p| p.tctl_value_c))
+    {
+        println!("Current Tctl   : {:.1} °C", temp);
+    }
+    if let Some(ref p) = snap.pm_table {
         println!(
-            "AMD P-State    : {} ({}, EPP: {}, Gov: {}, Boost: {})",
-            snap.pstate.scaling_driver,
-            snap.pstate.status,
-            snap.pstate.epp,
-            snap.pstate.scaling_governor,
-            if snap.pstate.boost_enabled.unwrap_or(true) { "ON" } else { "OFF" }
+            "Package Power  : {:.1} W / {:.0} W PPT (TDC {:.1}/{:.0} A, EDC {:.1}/{:.0} A, Vcore {:.3} V, SoC {:.3} V)",
+            p.ppt_value_w, p.ppt_limit_w, p.tdc_value_a, p.tdc_limit_a, p.edc_value_a, p.edc_limit_a, p.vddcr_cpu_v, p.vddcr_soc_v
         );
-        if snap.igpu.active {
-            println!(
-                "Raphael iGPU   : {} (DPM: {}, SCLK: {} MHz, Temp: {:.1}°C)",
-                snap.igpu.card_name,
-                snap.igpu.dpm_level,
-                snap.igpu.sclk_mhz.unwrap_or(0),
-                snap.igpu.temp_c.unwrap_or(0.0)
-            );
-        }
-        if let Some(temp) = snap.board.tctl_c.or_else(|| snap.pm_table.as_ref().map(|p| p.tctl_value_c)) {
-            println!("Current Tctl   : {:.1} °C", temp);
-        }
-        if let Some(ref p) = snap.pm_table {
-            println!(
-                "Package Power  : {:.1} W / {:.0} W PPT (TDC {:.1}/{:.0} A, EDC {:.1}/{:.0} A, Vcore {:.3} V, SoC {:.3} V)",
-                p.ppt_value_w, p.ppt_limit_w, p.tdc_value_a, p.tdc_limit_a, p.edc_value_a, p.edc_limit_a, p.vddcr_cpu_v, p.vddcr_soc_v
-            );
-        }
+    }
+
+    if path_mismatch {
         println!(
-            "Config File    : {} (TctlMax: {})",
+            "Daemon Config  : {} (TctlMax: {})",
             snap.config_path.display(),
             snap.config
                 .tctl_max_c
                 .map(|t| format!("{} °C", t))
                 .unwrap_or_else(|| "BIOS default".to_string())
         );
-        println!();
-        println!(
-            "{:<8} {:<10} {:<14} {:<12} {:<14} {:<14}",
-            "Core", "Threads", "CPPC Ranking", "Cur Freq", "Live SMU CO", "Saved Config CO"
-        );
-        println!("{}", "-".repeat(76));
-        for c in &snap.cores {
-            let tier = match c.cppc_ranking {
-                196 => " (Gold #1)",
-                191 => " (Silver #3)",
-                _ => "",
-            };
-            println!(
-                "Core {:<3} {:<10} {:<14} {:<12} {:<14} {:<14}",
-                c.core_id,
-                c.threads,
-                format!("{}{}", c.cppc_ranking, tier),
-                format!("{} MHz", c.cur_freq_mhz),
-                format!("{:+}", c.live_co),
-                format!("{:+}", c.saved_co),
-            );
+        match local_cfg_res {
+            Some(Ok(ref c)) => println!(
+                "Local Config   : {} (TctlMax: {})",
+                config_path.display(),
+                c.tctl_max_c
+                    .map(|t| format!("{} °C", t))
+                    .unwrap_or_else(|| "BIOS default".to_string())
+            ),
+            Some(Err(ref e)) => println!(
+                "Local Config   : {} (invalid: {})",
+                config_path.display(),
+                e
+            ),
+            None => println!(
+                "Local Config   : {} (not created yet)",
+                config_path.display()
+            ),
         }
-        return Ok(());
+    } else {
+        match local_cfg_res {
+            Some(Err(ref e)) if !snap.from_daemon => println!(
+                "Config File    : {} (invalid: {})",
+                config_path.display(),
+                e
+            ),
+            None if !snap.from_daemon => println!(
+                "Config File    : {} (not created yet)",
+                config_path.display()
+            ),
+            _ => println!(
+                "Config File    : {} (TctlMax: {})",
+                snap.config_path.display(),
+                snap.config
+                    .tctl_max_c
+                    .map(|t| format!("{} °C", t))
+                    .unwrap_or_else(|| "BIOS default".to_string())
+            ),
+        }
     }
 
-    smu.ensure_driver_loaded(None)?;
-    let info = smu.read_info()?;
-    let live_margins = smu.get_all_core_co_margins()?;
-    let pm = smu.read_pm_table().ok();
-    let board = read_board_telemetry();
-    let pstate = read_amd_pstate_telemetry();
-    let igpu = read_igpu_telemetry(&board);
-    let topologies = read_core_topologies();
-    let cfg = if config_path.exists() {
-        Some(CpuAdjustConfig::load_from_path(config_path)?)
+    let local_mtime_ms = file_mtime_ms(config_path);
+    let mtime_for_summary = if snap.from_daemon && !path_mismatch && local_mtime_ms > 0 {
+        local_mtime_ms
     } else {
-        None
+        snap.config_mtime_ms
     };
-
-    println!("=== AMD Ryzen SMU & CPU Voltage Status ===");
-    println!("CPU Model      : {} ({} Physical Cores)", cpu_model, topologies.len());
-    println!("Motherboard    : {}", board_name);
-    println!("Driver Version : {}", info.drv_version);
-    println!("SMU Firmware   : {}", info.smu_version);
-    println!("CPU Codename   : {} (Raphael / Ryzen 7000, {} Cores)", info.codename, topologies.len());
-    println!(
-        "AMD P-State    : {} ({}, EPP: {}, Gov: {}, Boost: {})",
-        pstate.scaling_driver,
-        pstate.status,
-        pstate.epp,
-        pstate.scaling_governor,
-        if pstate.boost_enabled.unwrap_or(true) { "ON" } else { "OFF" }
-    );
-    if igpu.active {
-        println!(
-            "Raphael iGPU   : {} (DPM: {}, SCLK: {} MHz, Temp: {:.1}°C)",
-            igpu.card_name,
-            igpu.dpm_level,
-            igpu.sclk_mhz.unwrap_or(0),
-            igpu.temp_c.unwrap_or(0.0)
-        );
-    }
-    if let Some(temp) = read_cpu_temp_c() {
-        println!("Current Tctl   : {:.1} °C", temp);
-    }
-    if let Some(ref p) = pm {
-        println!(
-            "Package Power  : {:.1} W / {:.0} W PPT (TDC {:.1}/{:.0} A, EDC {:.1}/{:.0} A, Vcore {:.3} V, SoC {:.3} V)",
-            p.ppt_value_w, p.ppt_limit_w, p.tdc_value_a, p.tdc_limit_a, p.edc_value_a, p.edc_limit_a, p.vddcr_cpu_v, p.vddcr_soc_v
-        );
-    }
-    if let Some(ref c) = cfg {
-        println!(
-            "Config File    : {} (TctlMax: {})",
-            config_path.display(),
-            c.tctl_max_c
-                .map(|t| format!("{} °C", t))
-                .unwrap_or_else(|| "BIOS default".to_string())
-        );
-    } else {
-        println!("Config File    : {} (not created yet)", config_path.display());
-    }
+    let (_, apply_summary) = snap.apply_state_summary(mtime_for_summary);
+    println!("Daemon Status  : {}", apply_summary);
     println!();
     println!(
         "{:<8} {:<10} {:<14} {:<12} {:<14} {:<14}",
         "Core", "Threads", "CPPC Ranking", "Cur Freq", "Live SMU CO", "Saved Config CO"
     );
     println!("{}", "-".repeat(76));
-
-    for topo in &topologies {
-        let idx = topo.core_id;
-        let live = live_margins.get(idx).copied().unwrap_or(0);
-        let saved_str = cfg
-            .as_ref()
-            .and_then(|c| c.core_offsets.get(idx).map(|v| format!("{:+}", v)))
-            .unwrap_or_else(|| "-".to_string());
-        let freq_str = topo
-            .cur_freq_mhz
-            .map(|f| format!("{} MHz", f))
-            .unwrap_or_else(|| "N/A".to_string());
-        let tier = match topo.cppc_ranking {
-            196 => " (Gold #1)",
-            191 => " (Silver #3)",
-            _ => "",
+    let local_cfg_opt = local_cfg_res.and_then(|r| r.ok());
+    for c in &snap.cores {
+        let tier_suffix =
+            if c.tier == "Gold #1" || c.tier == "Silver #3" || c.tier == "Silver" {
+                format!(" ({})", c.tier)
+            } else {
+                String::new()
+            };
+        let live_str = c
+            .live_co_opt
+            .map(|v| format!("{:+}", v))
+            .unwrap_or_else(|| "n/a".to_string());
+        let saved_co = if path_mismatch {
+            local_cfg_opt
+                .as_ref()
+                .and_then(|cfg| cfg.effective_core_offset(c.core_id))
+        } else {
+            c.saved_co_opt
         };
+        let saved_str = saved_co
+            .map(|v| format!("{:+}", v))
+            .unwrap_or_else(|| "-".to_string());
         println!(
             "Core {:<3} {:<10} {:<14} {:<12} {:<14} {:<14}",
-            idx,
-            topo.threads,
-            format!("{}{}", topo.cppc_ranking, tier),
-            freq_str,
-            format!("{:+}", live),
-            saved_str
+            c.core_id,
+            c.threads,
+            format!("{}{}", c.cppc_ranking, tier_suffix),
+            format!("{} MHz", c.cur_freq_mhz),
+            live_str,
+            saved_str,
         );
     }
-
+    let any_unset_core_differs = snap.cores.iter().any(|c| {
+        let saved_co = if path_mismatch {
+            local_cfg_opt
+                .as_ref()
+                .and_then(|cfg| cfg.effective_core_offset(c.core_id))
+        } else {
+            c.saved_co_opt
+        };
+        saved_co.is_none() && c.live_co_opt.unwrap_or(0) != 0
+    });
+    if any_unset_core_differs && !snap.boot_baseline_co_available {
+        println!(
+            "Note           : Unset CO core(s) have non-zero Live SMU CO and no boot baseline is available (stops managing; current value stays active until reboot)."
+        );
+    }
     Ok(())
 }
 
-fn cmd_daemon(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
-    println!("[cpu-adjust] Starting CPUAdjust startup daemon...");
-    smu.ensure_driver_loaded(None)?;
-    let initial_cfg = load_or_init_config(smu, config_path)?;
-    apply_config(smu, &initial_cfg)?;
+/// Exit code used when `cpu-adjust daemon` detects another daemon already holding `/run/cpu-adjust/daemon.lock`.
+/// Listed in `RestartPreventExitStatus=75` and `SuccessExitStatus=75` in `systemd/cpu-adjust.service`
+/// so systemd does not restart-churn or delete the runtime directory (#1, #12).
+pub const EXIT_CODE_ALREADY_RUNNING: i32 = 75;
 
-    let listen_addr =
-        env::var("CPU_ADJUST_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
-    let shared_state = match start_http_server(&listen_addr, smu.clone(), config_path, initial_cfg.clone(), false) {
-        Ok(st) => st,
+fn cmd_daemon(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
+    let listen_addr = daemon_addr();
+    validate_loopback_bind_addr(&listen_addr)?;
+
+    // Design Decision 3 (#7, #24) & Round 4 Fix 4 (#1, #12): hold an exclusive flock on
+    // `/run/cpu-adjust/daemon.lock` (mode 0600, root) for the daemon's entire lifetime.
+    let mut daemon_lock = match smu.acquire_daemon_lock() {
+        Ok(guard) => guard,
+        Err(e) if e.contains("already running") => {
+            eprintln!("[cpu-adjust] {}", e);
+            std::process::exit(EXIT_CODE_ALREADY_RUNNING);
+        }
+        Err(e) => return Err(e),
+    };
+
+    println!(
+        "[cpu-adjust] Starting CPUAdjust root daemon (config: {}, status API: http://{})...",
+        config_path.display(),
+        listen_addr
+    );
+
+    // Design Decision 1 (#5, #13, #19, #37, #48, #54): driver-not-loaded at startup is an
+    // apply/transient condition, NEVER a config parse error.
+    if let Err(e) = smu.ensure_driver_loaded() {
+        eprintln!("[cpu-adjust] Warning: {}", e);
+    }
+
+    let (initial_cfg, initial_mtime, initial_config_error) = match std::fs::symlink_metadata(config_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            let msg = format!(
+                "Refusing to read config {}: not a regular file",
+                config_path.display()
+            );
+            eprintln!("[cpu-adjust] {}", msg);
+            (CpuAdjustConfig::default(), None, Some(msg))
+        }
+        Ok(_) => match CpuAdjustConfig::load_from_path_for_daemon(config_path) {
+            Ok((cfg, warnings, fd_mtime)) => {
+                for w in &warnings {
+                    eprintln!("Config warning ({}): {}", config_path.display(), w);
+                }
+                if let Err(topo_err) = validate_config_topology(&cfg, &smu.cpu_dir) {
+                    eprintln!(
+                        "[cpu-adjust] Topology validation error in {}: {}",
+                        config_path.display(),
+                        topo_err
+                    );
+                    (CpuAdjustConfig::default(), fd_mtime, Some(topo_err))
+                } else {
+                    (cfg, fd_mtime, None)
+                }
+            }
+            Err(ConfigLoadError::Transient(msg)) => {
+                // Transient read/empty error at startup: do not consume mtime and do not set config_parse_error
+                // so the background apply worker retries on the next 1s tick (#1, #16, #22).
+                eprintln!("[cpu-adjust] Transient config read warning at startup: {}", msg);
+                (CpuAdjustConfig::default(), None, None)
+            }
+            Err(ConfigLoadError::InvalidFile(e) | ConfigLoadError::ParseOrValidate(e)) => {
+                let msg = format!("Invalid config {}: {}", config_path.display(), e);
+                eprintln!(
+                    "[cpu-adjust] {} — keeping daemon alive without applying invalid values",
+                    msg
+                );
+                (
+                    CpuAdjustConfig::default(),
+                    server::file_mtime(config_path),
+                    Some(msg),
+                )
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "[cpu-adjust] Config file {} not found; starting with no-op default configuration.",
+                config_path.display()
+            );
+            (CpuAdjustConfig::default(), None, None)
+        }
         Err(e) => {
-            eprintln!("[cpu-adjust] Warning: could not bind HTTP UI server on {}: {}", listen_addr, e);
-            Arc::new(Mutex::new(DaemonSharedState::new(
-                smu.clone(),
-                config_path.to_path_buf(),
-                initial_cfg.clone(),
-            )))
+            eprintln!(
+                "[cpu-adjust] Transient error inspecting {} at startup: {}",
+                config_path.display(),
+                e.kind()
+            );
+            (CpuAdjustConfig::default(), None, None)
         }
     };
 
-    let poll_secs = initial_cfg.poll_interval_secs.max(5);
+    let service_handle = start_daemon_background_services(
+        &listen_addr,
+        smu.clone(),
+        config_path,
+        initial_cfg.clone(),
+        initial_mtime,
+        initial_config_error,
+    )?;
+
+    let poll_secs = initial_cfg.poll_interval_secs.clamp(5, 86_400);
     println!(
-        "[cpu-adjust] Startup restoration complete. Monitoring SMU state every {}s...",
+        "[cpu-adjust] Daemon initialized. Single apply worker watching {} (~1s) and verifying drift every {}s...",
+        config_path.display(),
         poll_secs
     );
 
+    // Design Decision 2 (#11, #21, #44, #49, #50): the single background apply worker thread
+    // spawned by `start_daemon_background_services` owns all config reloads, applies, retries,
+    // and drift correction. The main loop only supervises driver presence and keeps `_daemon_lock`
+    // and `service_handle` alive.
     loop {
         let sleep_secs = {
-            let st = shared_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.config.poll_interval_secs.max(5)
+            let st = service_handle.lock().unwrap_or_else(|e| e.into_inner());
+            st.config.poll_interval_secs.clamp(5, 86_400)
         };
         thread::sleep(Duration::from_secs(sleep_secs));
 
-        if !smu.is_driver_loaded() {
-            eprintln!("[cpu-adjust] Warning: ryzen_smu driver unloaded; reloading...");
-            if let Err(e) = smu.ensure_driver_loaded(None) {
-                eprintln!("[cpu-adjust] Error reloading driver: {}", e);
-                continue;
+        if !daemon_lock.verify_still_linked() {
+            match smu.acquire_daemon_lock() {
+                Ok(new_guard) => {
+                    daemon_lock = new_guard;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[cpu-adjust] Daemon lock {} was replaced and is now held by another process ({}); exiting.",
+                        smu.daemon_lock_path.display(),
+                        e
+                    );
+                    std::process::exit(EXIT_CODE_ALREADY_RUNNING);
+                }
             }
         }
 
-        let mut st = shared_state.lock().unwrap_or_else(|e| e.into_inner());
-        let disk_changed = st.sync_from_disk_if_modified();
-        match st.smu.get_all_core_co_margins() {
-            Ok(live) => {
-                if disk_changed || live != st.config.core_offsets {
-                    println!(
-                        "[cpu-adjust] Syncing SMU state (live CO {:?} -> target {:?})...",
-                        live, st.config.core_offsets
-                    );
-                    if let Err(e) = st.apply_full_config() {
-                        eprintln!("[cpu-adjust] Failed to restore config: {}", e);
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("[cpu-adjust] Failed to query live SMU CO margins: {}", e);
+        if !smu.is_driver_loaded() {
+            eprintln!(
+                "[cpu-adjust] Warning: ryzen_smu driver unloaded; attempting modprobe ryzen_smu..."
+            );
+            if let Err(e) = smu.ensure_driver_loaded() {
+                eprintln!("[cpu-adjust] Error reloading driver: {}", e);
             }
         }
     }
+}
+
+fn parse_preset_args(args: &[String]) -> Result<(String, bool), String> {
+    let usage = "Usage: cpu-adjust preset <daily|cppc_tiered|eco_88w|stock> [--force]";
+    let mut preset_name: Option<String> = None;
+    let mut force = false;
+    for arg in &args[1..] {
+        if arg == "--force" || arg == "-f" {
+            force = true;
+        } else if preset_name.is_none() {
+            preset_name = Some(arg.clone());
+        } else {
+            return Err(format!("Unexpected extra argument '{}'. {}", arg, usage));
+        }
+    }
+    let Some(name) = preset_name else {
+        return Err(usage.to_string());
+    };
+    Ok((name, force))
 }
 
 fn run() -> Result<(), String> {
     let argv0 = env::args().next().unwrap_or_default();
     let invoked_as_gui = argv0.ends_with("cpu-adjust-gui");
 
-    let mut args: Vec<String> = env::args().skip(1).collect();
-    let mut config_path = PathBuf::from(DEFAULT_CONFIG_PATH);
-    if args.len() >= 2 && (args[0] == "--config" || args[0] == "-c") {
-        config_path = PathBuf::from(&args[1]);
-        args.drain(0..2);
-    }
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let (config_path, args) = parse_cli_args(&raw_args)?;
 
     let smu = RyzenSmu::new();
-    let num_cores = detect_num_cores().max(1);
+    let num_cores = smu.num_cores().max(1);
 
     if args.is_empty() {
         if invoked_as_gui {
-            return gui::run_gui(&smu, &config_path, false);
+            return gui::run_gui(&smu, &config_path);
         }
         print_usage();
         return Ok(());
@@ -427,158 +667,232 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "gui" | "--gui" => {
-            let web_mode = args.iter().any(|a| a == "--web" || a == "-w");
-            for i in 1..args.len() {
-                if (args[i] == "--scale" || args[i] == "-s") && i + 1 < args.len() {
-                    env::set_var("CPU_ADJUST_SCALE", &args[i + 1]);
-                } else if let Some(val) = args[i].strip_prefix("--scale=") {
-                    env::set_var("CPU_ADJUST_SCALE", val);
-                }
+            if let Some(scale) = parse_gui_scale_args(&args[1..])? {
+                env::set_var("CPU_ADJUST_SCALE", scale);
             }
-            gui::run_gui(&smu, &config_path, web_mode)
+            gui::run_gui(&smu, &config_path)
         }
-        " --web" | "--web" if invoked_as_gui => gui::run_gui(&smu, &config_path, true),
-        "--scale" | "-s" if invoked_as_gui => {
-            if let Some(val) = args.get(1) {
-                env::set_var("CPU_ADJUST_SCALE", val);
+        arg if invoked_as_gui
+            && (arg == "--scale" || arg == "-s" || arg.starts_with("--scale=")) =>
+        {
+            if let Some(scale) = parse_gui_scale_args(&args)? {
+                env::set_var("CPU_ADJUST_SCALE", scale);
             }
-            let web_mode = args.iter().any(|a| a == "--web" || a == "-w");
-            gui::run_gui(&smu, &config_path, web_mode)
+            gui::run_gui(&smu, &config_path)
         }
-        "tui" | "--tui" => tui::run_tui(&smu, &config_path),
-        "serve" | "web" => {
-            let addr = args
-                .get(1)
-                .map(|s| s.as_str())
-                .unwrap_or(DEFAULT_HTTP_ADDR);
-            let cfg = if config_path.exists() {
-                CpuAdjustConfig::load_from_path(&config_path)?
-            } else {
-                CpuAdjustConfig::default()
-            };
-            start_http_server(addr, smu, &config_path, cfg, true)?;
-            Ok(())
+        "tui" | "--tui" => {
+            ensure_exact_args(&args, 1, "cpu-adjust tui")?;
+            tui::run_tui(&smu, &config_path)
         }
         "preset" => {
-            let Some(preset_name) = args.get(1) else {
-                return Err(
-                    "Usage: cpu-adjust preset <daily|cppc_tiered|eco_88w|stock>".to_string(),
-                );
-            };
-            if !is_effective_root() {
-                let mut check_cfg = CpuAdjustConfig::default();
-                let desc = check_cfg.apply_preset(preset_name)?;
-                let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-                client.post_action(
-                    "/api/preset",
-                    &format!("{{\"preset\":\"{}\",\"save\":true}}", preset_name),
+            let (preset_name, force) = parse_preset_args(&args)?;
+            let mut desc = String::new();
+            if force {
+                // Design Decision 6 (#17): allow `preset <name> --force` (especially `preset stock --force`)
+                // to replace a damaged/unparseable or 0-byte config file under LOCK_EX.
+                let cpu_dir = smu.cpu_dir.clone();
+                let preset_ref = preset_name.clone();
+                let cfg = CpuAdjustConfig::overwrite_file_forced(&config_path, |c| {
+                    desc = c.apply_preset_from_sysfs(&preset_ref, &cpu_dir)?.to_string();
+                    validate_config_topology(c, &cpu_dir)?;
+                    Ok(())
+                })?;
+                finish_config_save(
+                    &smu,
+                    &config_path,
+                    &cfg,
+                    &format!("preset '{}' (--force)", preset_name),
                 )?;
-                println!(
-                    "[cpu-adjust] Activated preset '{}' ({}) via daemon and saved to {}",
-                    preset_name,
-                    desc,
-                    config_path.display()
-                );
-                return Ok(());
+            } else {
+                modify_and_save_config(
+                    &smu,
+                    &config_path,
+                    &format!("preset '{}'", preset_name),
+                    |cfg| {
+                        desc = cfg
+                            .apply_preset_from_sysfs(&preset_name, &smu.cpu_dir)?
+                            .to_string();
+                        validate_config_topology(cfg, &smu.cpu_dir)?;
+                        Ok(())
+                    },
+                )?;
             }
-            smu.ensure_driver_loaded(None)?;
-            let mut cfg = load_or_init_config(&smu, &config_path)?;
-            let desc = cfg.apply_preset(preset_name)?;
-            apply_config(&smu, &cfg)?;
-            cfg.save_to_path(&config_path)?;
-            println!(
-                "[cpu-adjust] Activated preset '{}' ({}) and saved to {}",
-                preset_name,
-                desc,
-                config_path.display()
-            );
+            if (preset_name == "stock" || preset_name == "default")
+                && smu::BootBaseline::load_existing(&smu).is_none()
+            {
+                println!(
+                    "[cpu-adjust] Preset '{}': stops managing; current value stays active until reboot",
+                    preset_name
+                );
+            } else {
+                println!("[cpu-adjust] Preset '{}': {}", preset_name, desc);
+            }
             Ok(())
         }
-        "status" => cmd_status(&smu, &config_path),
+        "status" => {
+            ensure_exact_args(&args, 1, "cpu-adjust status")?;
+            cmd_status(&smu, &config_path)
+        }
         "apply" => {
+            ensure_exact_args(&args, 1, "cpu-adjust apply")?;
+            let addr = daemon_addr();
+            let client = BackendClient::new(&addr, smu.clone(), &config_path);
             if !is_effective_root() {
-                let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-                let snap = client.post_action("/api/apply", "{}")?;
-                println!(
-                    "[cpu-adjust] Applied configuration from {} via daemon (CO: {:?})",
-                    snap.config_path.display(),
-                    snap.config.core_offsets
-                );
+                // Design Decision 5 (#8, #41, #62): call `fetch_daemon_snapshot()` first so post-connect
+                // UID verification runs, then check `untrusted_listener_error()` and exit non-zero on a squatted port.
+                let snap_opt = client.fetch_daemon_snapshot();
+                if let Some(untrusted_err) = client.untrusted_listener_error() {
+                    return Err(format!("Refusing to trust daemon: {}", untrusted_err));
+                }
+                if let Some(snap) = snap_opt {
+                    if !paths_match(&snap.config_path, &config_path) {
+                        return Err(format!(
+                            "Warning: daemon watches {}, you are editing {}",
+                            snap.config_path.display(),
+                            config_path.display()
+                        ));
+                    }
+                    let local_mtime = file_mtime_ms(&config_path);
+                    let (code, summary) = snap.apply_state_summary(local_mtime);
+                    println!(
+                        "[cpu-adjust] Note: cpu-adjust.service watches {} and applies changes automatically ({}).",
+                        config_path.display(),
+                        summary
+                    );
+                    if code == "error" {
+                        return Err(summary);
+                    }
+                } else {
+                    println!(
+                        "[cpu-adjust] Note: cpu-adjust.service applies {} automatically when running. Start the service or run 'sudo cpu-adjust apply' to apply directly as root.",
+                        config_path.display()
+                    );
+                }
                 return Ok(());
             }
-            smu.ensure_driver_loaded(None)?;
-            let cfg = load_or_init_config(&smu, &config_path)?;
-            apply_config(&smu, &cfg)
+            if !config_path.exists() {
+                return Err(format!(
+                    "Configuration file {} does not exist",
+                    config_path.display()
+                ));
+            }
+            let cfg = CpuAdjustConfig::load_from_path(&config_path)?;
+            validate_config_topology(&cfg, &smu.cpu_dir)?;
+
+            // Design Decision 3 (#7, #24, #39) & Round 5 Fix 3 (#3): only direct-apply as root if no daemon holds daemon.lock.
+            let _direct_lock = match smu.acquire_direct_apply_lock() {
+                DirectApplyLockOutcome::Acquired(guard) => guard,
+                DirectApplyLockOutcome::BusyDirectApply(reason) => {
+                    return Err(format!("{}; retry in a moment.", reason));
+                }
+                DirectApplyLockOutcome::DaemonRunning | DirectApplyLockOutcome::Unprivileged => {
+                    if let Some(snap) = client.fetch_daemon_snapshot() {
+                        if !paths_match(&snap.config_path, &config_path) {
+                            return Err(format!(
+                                "Refusing direct hardware apply while cpu-adjust.service is running and watching {} (you specified {}). Update {} or stop cpu-adjust.service first.",
+                                snap.config_path.display(),
+                                config_path.display(),
+                                snap.config_path.display()
+                            ));
+                        }
+                        let local_mtime = file_mtime_ms(&config_path);
+                        let (code, summary) = snap.apply_state_summary(local_mtime);
+                        println!(
+                            "[cpu-adjust] cpu-adjust.service is running and manages {} ({}).",
+                            config_path.display(),
+                            summary
+                        );
+                        if code == "error" {
+                            return Err(summary);
+                        }
+                        return Ok(());
+                    }
+                    println!(
+                        "[cpu-adjust] cpu-adjust.service holds the daemon lock and applies {} automatically.",
+                        config_path.display()
+                    );
+                    return Ok(());
+                }
+            };
+
+            let res = apply_config(&smu, &cfg);
+            if res.is_ok() {
+                if res.warnings.is_empty() {
+                    println!(
+                        "[cpu-adjust] Applied configuration from {} directly to hardware.",
+                        config_path.display()
+                    );
+                } else {
+                    println!(
+                        "[cpu-adjust] Applied configuration from {} directly to hardware ({}).",
+                        config_path.display(),
+                        res.warnings.join("; ")
+                    );
+                }
+                Ok(())
+            } else {
+                Err(format!("Apply completed with errors: {}", res.summary()))
+            }
         }
         "save" => {
+            ensure_exact_args(&args, 1, "cpu-adjust save")?;
             if !is_effective_root() {
-                let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-                let snap = client.post_action("/api/save", "{}")?;
-                println!(
-                    "[cpu-adjust] Saved live SMU Curve Optimizer offsets {:?} to {}",
-                    snap.config.core_offsets,
-                    snap.config_path.display()
+                return Err(
+                    "Refusing to save live SMU values: 'cpu-adjust save' requires root privileges and a verified SMU"
+                        .to_string(),
                 );
-                return Ok(());
             }
-            smu.ensure_driver_loaded(None)?;
-            let mut cfg = if config_path.exists() {
-                CpuAdjustConfig::load_from_path(&config_path)?
-            } else {
-                CpuAdjustConfig::default()
-            };
-            let live = smu.get_all_core_co_margins()?;
-            cfg.core_offsets = live;
-            cfg.save_to_path(&config_path)?;
+            smu.ensure_driver_loaded()?;
+            let verified = smu.verify()?;
+            let live_offsets = verified.get_all_core_co_margins()?;
+            // Design Decision 3 (#42): root `save` writes live CO margins to config.toml and NEVER
+            // re-applies other config fields to hardware as a side effect.
+            CpuAdjustConfig::update_file(&config_path, |cfg| {
+                cfg.all_core_offset = None;
+                cfg.sparse_core_offsets.clear();
+                cfg.core_offsets = live_offsets.clone();
+                validate_config_topology(cfg, &smu.cpu_dir)?;
+                Ok(())
+            })?;
             println!(
-                "[cpu-adjust] Saved live SMU Curve Optimizer offsets {:?} to {}",
-                cfg.core_offsets,
+                "[cpu-adjust] Saved live SMU Curve Optimizer offsets {:?} to {}.",
+                live_offsets,
                 config_path.display()
             );
             Ok(())
         }
         "set-all" => {
-            let Some(val_str) = args.get(1) else {
-                return Err("Usage: cpu-adjust set-all <margin> (e.g. cpu-adjust set-all -10)".to_string());
-            };
+            ensure_exact_args(
+                &args,
+                2,
+                "cpu-adjust set-all <margin> (e.g. cpu-adjust set-all -10)",
+            )?;
+            let val_str = &args[1];
             let margin: i16 = val_str
                 .parse()
                 .map_err(|e| format!("Invalid margin '{}': {}", val_str, e))?;
-
-            if !is_effective_root() {
-                let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-                client.post_action(
-                    "/api/co/all",
-                    &format!("{{\"margin\":{},\"save\":true}}", margin),
-                )?;
-                println!(
-                    "[cpu-adjust] Applied and saved all-core offset {:+} via daemon to {}",
-                    margin,
-                    config_path.display()
-                );
-                return Ok(());
-            }
-
-            smu.ensure_driver_loaded(None)?;
-            let mut cfg = load_or_init_config(&smu, &config_path)?;
-            let verified = smu.set_all_core_co_margin(margin)?;
-            cfg.core_offsets = verified;
-            apply_config(&smu, &cfg)?;
-            cfg.save_to_path(&config_path)?;
-            println!(
-                "[cpu-adjust] Saved all-core offset {:+} to {}",
-                margin,
-                config_path.display()
-            );
-            Ok(())
+            modify_and_save_config(
+                &smu,
+                &config_path,
+                &format!("all-core CO offset {:+}", margin),
+                |cfg| {
+                    cfg.all_core_offset = Some(margin);
+                    cfg.core_offsets.clear();
+                    cfg.sparse_core_offsets.clear();
+                    validate_config_topology(cfg, &smu.cpu_dir)?;
+                    Ok(())
+                },
+            )
         }
         "set-core" => {
-            if args.len() < 3 {
-                return Err(format!(
-                    "Usage: cpu-adjust set-core <core_id 0..{}> <margin> (e.g. cpu-adjust set-core 1 -20)",
+            ensure_exact_args(
+                &args,
+                3,
+                &format!(
+                    "cpu-adjust set-core <core_id 0..{}> <margin> (e.g. cpu-adjust set-core 1 -20)",
                     num_cores - 1
-                ));
-            }
+                ),
+            )?;
             let core_id: usize = args[1]
                 .parse()
                 .map_err(|e| format!("Invalid core_id '{}': {}", args[1], e))?;
@@ -588,44 +902,32 @@ fn run() -> Result<(), String> {
             let margin: i16 = args[2]
                 .parse()
                 .map_err(|e| format!("Invalid margin '{}': {}", args[2], e))?;
-
-            if !is_effective_root() {
-                let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-                client.post_action(
-                    "/api/co/core",
-                    &format!("{{\"core\":{},\"margin\":{},\"save\":true}}", core_id, margin),
-                )?;
-                println!(
-                    "[cpu-adjust] Updated Core {} Curve Optimizer offset to {:+} via daemon and saved to {}",
-                    core_id,
-                    margin,
-                    config_path.display()
-                );
-                return Ok(());
-            }
-
-            smu.ensure_driver_loaded(None)?;
-            let mut cfg = load_or_init_config(&smu, &config_path)?;
-            let verified = smu.set_core_co_margin(core_id as u8, margin)?;
-            if core_id < cfg.core_offsets.len() {
-                cfg.core_offsets[core_id] = verified;
-            }
-            cfg.save_to_path(&config_path)?;
-            println!(
-                "[cpu-adjust] Updated Core {} Curve Optimizer offset to {:+} and saved to {}",
-                core_id,
-                verified,
-                config_path.display()
-            );
-            Ok(())
+            // Design Decision 9 (#14, #43): `set-core` writes ONLY the specified core's offset
+            // (using `[curve_optimizer] core_N` when dense `core_offsets` does not cover `core_id`),
+            // never reading live hardware CO into `core_offsets` and never padding with 0.
+            modify_and_save_config(
+                &smu,
+                &config_path,
+                &format!("Core {} CO offset {:+}", core_id, margin),
+                |cfg| {
+                    if core_id < cfg.core_offsets.len() {
+                        cfg.core_offsets[core_id] = margin;
+                        cfg.sparse_core_offsets.remove(&core_id);
+                    } else {
+                        cfg.sparse_core_offsets.insert(core_id, margin);
+                    }
+                    validate_config_topology(cfg, &smu.cpu_dir)?;
+                    Ok(())
+                },
+            )
         }
         "set-cores" => {
-            let Some(list_str) = args.get(1) else {
-                return Err(
-                    "Usage: cpu-adjust set-cores <c0,c1,...> (e.g. -10,-20,-15,-20,-10,-18,-10,-15)"
-                        .to_string(),
-                );
-            };
+            ensure_exact_args(
+                &args,
+                2,
+                "cpu-adjust set-cores <c0,c1,...> (e.g. -10,-20,-15,-20,-10,-18,-10,-15)",
+            )?;
+            let list_str = &args[1];
             let parts: Vec<&str> = list_str.split(',').map(|s| s.trim()).collect();
             if parts.len() != num_cores {
                 return Err(format!(
@@ -640,152 +942,213 @@ fn run() -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("Invalid offset '{}' for core {}: {}", part, i, e))?;
             }
-
-            if !is_effective_root() {
-                let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-                let csv = new_offsets
-                    .iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                client.post_action(
-                    "/api/co/cores",
-                    &format!("{{\"offsets\":[{}],\"save\":true}}", csv),
-                )?;
-                println!(
-                    "[cpu-adjust] Saved per-core offsets {:?} via daemon to {}",
-                    new_offsets,
-                    config_path.display()
-                );
-                return Ok(());
-            }
-
-            smu.ensure_driver_loaded(None)?;
-            let mut cfg = load_or_init_config(&smu, &config_path)?;
-            cfg.core_offsets = new_offsets;
-            apply_config(&smu, &cfg)?;
-            cfg.save_to_path(&config_path)?;
-            println!(
-                "[cpu-adjust] Saved per-core offsets {:?} to {}",
-                cfg.core_offsets,
-                config_path.display()
-            );
-            Ok(())
+            modify_and_save_config(
+                &smu,
+                &config_path,
+                &format!("per-core CO offsets {:?}", new_offsets),
+                |cfg| {
+                    cfg.all_core_offset = None;
+                    cfg.sparse_core_offsets.clear();
+                    cfg.core_offsets = new_offsets;
+                    validate_config_topology(cfg, &smu.cpu_dir)?;
+                    Ok(())
+                },
+            )
         }
         "set-temp" => {
-            let Some(temp_str) = args.get(1) else {
-                return Err("Usage: cpu-adjust set-temp <temp_c> (e.g. cpu-adjust set-temp 90)".to_string());
-            };
+            ensure_exact_args(
+                &args,
+                2,
+                "cpu-adjust set-temp <temp_c> (e.g. cpu-adjust set-temp 90)",
+            )?;
+            let temp_str = &args[1];
             let temp_c: u32 = temp_str
                 .parse()
                 .map_err(|e| format!("Invalid temperature '{}': {}", temp_str, e))?;
-
-            if !is_effective_root() {
-                let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-                client.post_action(
-                    "/api/limits",
-                    &format!("{{\"tctl_max_c\":{},\"save\":true}}", temp_c),
-                )?;
-                println!(
-                    "[cpu-adjust] Set TctlMax thermal limit to {}°C via daemon and saved to {}",
-                    temp_c,
-                    config_path.display()
-                );
-                return Ok(());
-            }
-
-            smu.ensure_driver_loaded(None)?;
-            let mut cfg = load_or_init_config(&smu, &config_path)?;
-            smu.set_tctl_max(temp_c)?;
-            cfg.tctl_max_c = Some(temp_c);
-            cfg.save_to_path(&config_path)?;
-            println!(
-                "[cpu-adjust] Set TctlMax thermal limit to {}°C and saved to {}",
-                temp_c,
-                config_path.display()
-            );
-            Ok(())
+            modify_and_save_config(
+                &smu,
+                &config_path,
+                &format!("TctlMax thermal limit {}°C", temp_c),
+                |cfg| {
+                    cfg.tctl_max_c = Some(temp_c);
+                    Ok(())
+                },
+            )
         }
         "set-epp" => {
-            let Some(epp) = args.get(1) else {
-                return Err(
-                    "Usage: cpu-adjust set-epp <performance|balance_performance|balance_power|power>"
-                        .to_string(),
-                );
-            };
-            let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-            client.post_action(
-                "/api/pstate",
-                &format!("{{\"epp\":\"{}\",\"save\":true}}", epp),
+            ensure_exact_args(
+                &args,
+                2,
+                "cpu-adjust set-epp <performance|balance_performance|balance_power|power>",
             )?;
-            println!("[cpu-adjust] Set AMD P-State EPP to '{}' and saved to {}", epp, config_path.display());
-            Ok(())
+            let epp = &args[1];
+            modify_and_save_config(
+                &smu,
+                &config_path,
+                &format!("AMD P-State EPP '{}'", epp),
+                |cfg| {
+                    cfg.pstate_epp = Some(epp.clone());
+                    Ok(())
+                },
+            )
         }
         "set-igpu-dpm" => {
-            let Some(level) = args.get(1) else {
-                return Err(
-                    "Usage: cpu-adjust set-igpu-dpm <auto|low|high|profile_standard|profile_min_sclk|profile_min_mclk|profile_peak>"
-                        .to_string(),
-                );
-            };
-            let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-            client.post_action(
-                "/api/igpu",
-                &format!("{{\"dpm_level\":\"{}\",\"save\":true}}", level),
+            ensure_exact_args(
+                &args,
+                2,
+                "cpu-adjust set-igpu-dpm <auto|low|high|profile_standard|profile_min_sclk|profile_min_mclk|profile_peak>",
             )?;
-            println!("[cpu-adjust] Set Raphael iGPU DPM level to '{}' and saved to {}", level, config_path.display());
-            Ok(())
+            let level = &args[1];
+            modify_and_save_config(
+                &smu,
+                &config_path,
+                &format!("Raphael iGPU DPM level '{}'", level),
+                |cfg| {
+                    cfg.igpu_dpm_level = Some(level.clone());
+                    Ok(())
+                },
+            )
         }
         "set-gfx-co" => {
-            let Some(val_str) = args.get(1) else {
-                return Err("Usage: cpu-adjust set-gfx-co <margin -30..10>".to_string());
-            };
+            ensure_exact_args(&args, 2, "cpu-adjust set-gfx-co <margin -30..10>")?;
+            let val_str = &args[1];
             let margin: i16 = val_str
                 .parse()
                 .map_err(|e| format!("Invalid iGPU CO margin '{}': {}", val_str, e))?;
-            let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-            client.post_action(
-                "/api/smu-advanced",
-                &format!("{{\"gfx_co_margin\":{},\"save\":true}}", margin),
-            )?;
-            println!("[cpu-adjust] Set Raphael iGPU Curve Optimizer to {:+} and saved to {}", margin, config_path.display());
-            Ok(())
+            modify_and_save_config(
+                &smu,
+                &config_path,
+                &format!("Raphael iGPU CO {:+}", margin),
+                |cfg| {
+                    cfg.gfx_co_margin = Some(margin);
+                    Ok(())
+                },
+            )
         }
         "set-soc-limits" => {
-            if args.len() < 3 {
-                return Err("Usage: cpu-adjust set-soc-limits <tdc_soc_a> <edc_soc_a>".to_string());
-            }
+            ensure_exact_args(
+                &args,
+                3,
+                "cpu-adjust set-soc-limits <tdc_soc_a> <edc_soc_a>",
+            )?;
             let tdc: u32 = args[1]
                 .parse()
                 .map_err(|e| format!("Invalid TDC_SOC '{}': {}", args[1], e))?;
             let edc: u32 = args[2]
                 .parse()
                 .map_err(|e| format!("Invalid EDC_SOC '{}': {}", args[2], e))?;
-            let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-            client.post_action(
-                "/api/smu-advanced",
-                &format!("{{\"tdc_soc_limit_a\":{},\"edc_soc_limit_a\":{},\"save\":true}}", tdc, edc),
-            )?;
-            println!("[cpu-adjust] Set SoC current limits to TDC_SOC={}A, EDC_SOC={}A and saved to {}", tdc, edc, config_path.display());
-            Ok(())
+            modify_and_save_config(
+                &smu,
+                &config_path,
+                &format!("SoC current limits TDC_SOC={}A, EDC_SOC={}A", tdc, edc),
+                |cfg| {
+                    cfg.tdc_soc_limit_a = Some(tdc);
+                    cfg.edc_soc_limit_a = Some(edc);
+                    Ok(())
+                },
+            )
         }
         "set-scalar" => {
-            let Some(val_str) = args.get(1) else {
-                return Err("Usage: cpu-adjust set-scalar <1..10>".to_string());
-            };
+            ensure_exact_args(&args, 2, "cpu-adjust set-scalar <1..10>")?;
+            let val_str = &args[1];
             let scalar: u32 = val_str
                 .parse()
                 .map_err(|e| format!("Invalid PBO FIT scalar '{}': {}", val_str, e))?;
-            let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), &config_path);
-            client.post_action(
-                "/api/smu-advanced",
-                &format!("{{\"pbo_scalar\":{},\"save\":true}}", scalar),
-            )?;
-            println!("[cpu-adjust] Set PBO FIT Scalar to {}x and saved to {}", scalar, config_path.display());
-            Ok(())
+            modify_and_save_config(
+                &smu,
+                &config_path,
+                &format!("PBO FIT Scalar {}x", scalar),
+                |cfg| {
+                    cfg.pbo_scalar = Some(scalar);
+                    Ok(())
+                },
+            )
         }
-        "daemon" => cmd_daemon(&smu, &config_path),
-        other => Err(format!("Unknown command '{}'. Run 'cpu-adjust --help' for usage.", other)),
+        "daemon" => {
+            ensure_exact_args(&args, 1, "cpu-adjust daemon")?;
+            cmd_daemon(&smu, &config_path)
+        }
+        other => Err(format!(
+            "Unknown command '{}'. Run 'cpu-adjust --help' for usage.",
+            other
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cli_args_config_in_any_position() {
+        let raw = vec![
+            "set-temp".to_string(),
+            "85".to_string(),
+            "--config".to_string(),
+            "/tmp/custom.toml".to_string(),
+        ];
+        let (path, rest) = parse_cli_args(&raw).unwrap();
+        assert_eq!(path, PathBuf::from("/tmp/custom.toml"));
+        assert_eq!(rest, vec!["set-temp".to_string(), "85".to_string()]);
+
+        let raw_eq = vec![
+            "preset".to_string(),
+            "--config=/tmp/other.toml".to_string(),
+            "daily".to_string(),
+        ];
+        let (path2, rest2) = parse_cli_args(&raw_eq).unwrap();
+        assert_eq!(path2, PathBuf::from("/tmp/other.toml"));
+        assert_eq!(rest2, vec!["preset".to_string(), "daily".to_string()]);
+
+        assert!(parse_cli_args(&["--config".to_string()]).is_err());
+        assert!(parse_cli_args(&["--config=".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_parse_gui_scale_args_and_reject_trailing() {
+        assert_eq!(
+            parse_gui_scale_args(&["--scale".to_string(), "1.5".to_string()]).unwrap(),
+            Some("1.5".to_string())
+        );
+        assert_eq!(
+            parse_gui_scale_args(&["-s".to_string(), "2.0".to_string()]).unwrap(),
+            Some("2.0".to_string())
+        );
+        assert_eq!(
+            parse_gui_scale_args(&["--scale=1.25".to_string()]).unwrap(),
+            Some("1.25".to_string())
+        );
+        assert!(parse_gui_scale_args(&["--scale".to_string(), "0.6".to_string()]).is_err());
+        assert!(parse_gui_scale_args(&["--scale=0.6".to_string()]).is_err());
+        assert!(parse_gui_scale_args(&["--scale".to_string()]).is_err());
+        assert!(parse_gui_scale_args(&["--unknown".to_string()]).is_err());
+
+        assert_eq!(
+            parse_preset_args(&["preset".to_string(), "stock".to_string()]).unwrap(),
+            ("stock".to_string(), false)
+        );
+        assert_eq!(
+            parse_preset_args(&[
+                "preset".to_string(),
+                "stock".to_string(),
+                "--force".to_string()
+            ])
+            .unwrap(),
+            ("stock".to_string(), true)
+        );
+        assert!(parse_preset_args(&[
+            "preset".to_string(),
+            "stock".to_string(),
+            "extra".to_string()
+        ])
+        .is_err());
+
+        assert!(ensure_exact_args(
+            &["set-temp".to_string(), "85".to_string(), "extra".to_string()],
+            2,
+            "cpu-adjust set-temp <temp_c>"
+        )
+        .is_err());
     }
 }
 

@@ -91,7 +91,10 @@ impl NativeGuiState {
 
         // Box 1: iGPU Curve Optimizer (0x08 / 0xD6)
         fb.draw_card_thick(b1x, b1y, box_w, box_h, COL_BG_CARD_ALT, COL_BORDER, bdr);
-        let gfx_str = format!("{:+}", self.staged_gfx_co);
+        let gfx_str = self
+            .staged_gfx_co
+            .map(|v| format!("{:+}", v))
+            .unwrap_or_else(|| "BIOS".to_string());
         let gfx_w = fb.measure_text_px(&gfx_str, val_fpx, true, true);
         fb.draw_text_px(
             b1x + box_w - gfx_w - sc(14),
@@ -117,7 +120,25 @@ impl NativeGuiState {
             fb,
             b1x + sc(14),
             b1y + sc(38),
-            sc(32),
+            sc(52),
+            sc(26),
+            if self.staged_gfx_co.is_some() {
+                "ON"
+            } else {
+                "BIOS"
+            },
+            box_btn_fpx,
+            COL_BG_CARD,
+            COL_PURPLE,
+            COL_PURPLE,
+            s,
+            UiAction::ToggleGfxCo,
+        );
+        self.draw_button_scaled(
+            fb,
+            b1x + sc(72),
+            b1y + sc(38),
+            sc(30),
             sc(26),
             "-",
             box_btn_fpx,
@@ -129,11 +150,11 @@ impl NativeGuiState {
         );
         self.draw_slider(
             fb,
-            b1x + sc(54),
+            b1x + sc(108),
             b1y + sc(38),
-            box_w - sc(108),
+            box_w - sc(160),
             sc(26),
-            self.staged_gfx_co as i32,
+            self.staged_gfx_co.unwrap_or(0) as i32,
             -30,
             10,
             COL_PURPLE,
@@ -168,7 +189,10 @@ impl NativeGuiState {
 
         // Box 2: PBO FIT Scalar (0x5E / 0x6D)
         fb.draw_card_thick(b2x, b1y, box_w, box_h, COL_BG_CARD_ALT, COL_BORDER, bdr);
-        let sc_str = format!("{}x", self.staged_pbo_scalar);
+        let sc_str = self
+            .staged_pbo_scalar
+            .map(|v| format!("{}x", v))
+            .unwrap_or_else(|| "BIOS".to_string());
         let sc_w = fb.measure_text_px(&sc_str, val_fpx, true, true);
         fb.draw_text_px(
             b2x + box_w - sc_w - sc(14),
@@ -195,7 +219,7 @@ impl NativeGuiState {
         let sb_w_btn = (box_w - sc(28) - 5 * sb_gap) / 6;
         for (i, &sv) in scalars.iter().enumerate() {
             let sx = b2x + sc(14) + (i as i32) * (sb_w_btn + sb_gap);
-            let active = self.staged_pbo_scalar == sv;
+            let active = self.staged_pbo_scalar == Some(sv);
             self.draw_button_scaled(
                 fb,
                 sx,

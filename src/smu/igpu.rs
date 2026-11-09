@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use super::board_sensors::BoardTelemetry;
 use super::HardwareSubsystem;
 
+pub const DEFAULT_DRM_SYSFS_ROOT: &str = "/sys/class/drm";
+
 /// AMD Raphael RDNA2 Integrated GPU DPM telemetry (`/sys/class/drm/card*/device/`)
 #[derive(Debug, Clone)]
 pub struct IgpuTelemetry {
@@ -102,8 +104,7 @@ impl HardwareSubsystem for IgpuTelemetry {
     }
 }
 
-fn find_amd_igpu_drm_device() -> Option<(String, PathBuf)> {
-    let drm_root = Path::new("/sys/class/drm");
+fn find_amd_igpu_drm_device_at(drm_root: &Path) -> Option<(String, PathBuf)> {
     let entries = fs::read_dir(drm_root).ok()?;
     let mut cards: Vec<(String, PathBuf)> = entries
         .flatten()
@@ -133,8 +134,8 @@ fn compact_dpm_table(raw: &str) -> String {
         .join("  •  ")
 }
 
-/// Reads AMD Raphael RDNA2 Integrated GPU DPM state and clock/memory telemetry from `/sys/class/drm/card*/device/`.
-pub fn read_igpu_telemetry(board: &BoardTelemetry) -> IgpuTelemetry {
+/// Reads AMD Raphael RDNA2 Integrated GPU DPM state and clock/memory telemetry from `drm_root/card*/device/`.
+pub fn read_igpu_telemetry_from(drm_root: &Path, board: &BoardTelemetry) -> IgpuTelemetry {
     let mut igpu = IgpuTelemetry {
         temp_c: board.igpu_temp_c,
         power_w: board.igpu_power_w,
@@ -144,7 +145,7 @@ pub fn read_igpu_telemetry(board: &BoardTelemetry) -> IgpuTelemetry {
         ..Default::default()
     };
 
-    let Some((card_name, dev_dir)) = find_amd_igpu_drm_device() else {
+    let Some((card_name, dev_dir)) = find_amd_igpu_drm_device_at(drm_root) else {
         return igpu;
     };
 
@@ -215,8 +216,8 @@ pub fn read_igpu_telemetry(board: &BoardTelemetry) -> IgpuTelemetry {
     igpu
 }
 
-/// Sets the AMD iGPU DPM performance level (`auto`, `low`, `high`, `profile_standard`, `profile_min_sclk`, `profile_min_mclk`, `profile_peak`).
-pub fn set_igpu_dpm_level(level: &str) -> Result<(), String> {
+/// Sets the AMD iGPU DPM performance level (`auto`, `low`, `high`, `profile_standard`, `profile_min_sclk`, `profile_min_mclk`, `profile_peak`) under `drm_root`.
+pub fn set_igpu_dpm_level_at(drm_root: &Path, level: &str) -> Result<(), String> {
     let valid = [
         "auto",
         "low",
@@ -232,11 +233,11 @@ pub fn set_igpu_dpm_level(level: &str) -> Result<(), String> {
             level
         ));
     }
-    let Some((_, dev_dir)) = find_amd_igpu_drm_device() else {
-        return Err(
-            "AMD Raphael iGPU DRM device with power_dpm_force_performance_level not found"
-                .to_string(),
-        );
+    let Some((_, dev_dir)) = find_amd_igpu_drm_device_at(drm_root) else {
+        return Err(format!(
+            "AMD Raphael iGPU DRM device with power_dpm_force_performance_level not found under {}",
+            drm_root.display()
+        ));
     };
     let p = dev_dir.join("power_dpm_force_performance_level");
     fs::write(&p, format!("{}\n", level))

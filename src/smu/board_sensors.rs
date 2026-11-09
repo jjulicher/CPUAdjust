@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const DEFAULT_HWMON_SYSFS_ROOT: &str = "/sys/class/hwmon";
+
 /// Hardware monitoring telemetry from Linux `/sys/class/hwmon/` (`k10temp`, `nct6799`, `amdgpu`, `spd5118`, `nvme`)
 #[derive(Debug, Clone, Default)]
 pub struct BoardTelemetry {
@@ -17,15 +19,9 @@ pub struct BoardTelemetry {
     pub fans_rpm: Vec<(String, u32)>,
 }
 
-/// Reads current CPU package temperature (Tctl) in °C from `/sys/class/hwmon/` (`k10temp`).
-pub fn read_cpu_temp_c() -> Option<f32> {
-    read_board_telemetry().tctl_c
-}
-
-/// Reads comprehensive CPU, motherboard, iGPU, DDR5, and fan telemetry from `/sys/class/hwmon/`.
-pub fn read_board_telemetry() -> BoardTelemetry {
+/// Reads comprehensive CPU, motherboard, iGPU, DDR5, and fan telemetry from `hwmon_root`.
+pub fn read_board_telemetry_from(hwmon_root: &Path) -> BoardTelemetry {
     let mut board = BoardTelemetry::default();
-    let hwmon_root = Path::new("/sys/class/hwmon");
     let Ok(entries) = fs::read_dir(hwmon_root) else {
         return board;
     };

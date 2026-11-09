@@ -1,0 +1,42 @@
+# CPUAdjust Configuration (AMD Ryzen 7000 Raphael)
+# Unset / commented-out keys leave firmware (BIOS) defaults untouched.
+# Range for core_offsets: -50 (max undervolt) to +10 (overvolt)
+
+# Monitoring / verification interval in seconds for daemon mode
+poll_interval_secs = 60
+
+# Optional TctlMax thermal limit in °C (45..95)
+# tctl_max_c = 90
+
+# Optional PBO Package Power & Current Limits
+# ppt_limit_w = 142
+# tdc_limit_a = 110
+# edc_limit_a = 170
+
+# Optional SMU Advanced & SoC Controls
+# gfx_co_margin = 0
+# tdc_soc_limit_a = 40
+# edc_soc_limit_a = 65
+# pbo_scalar = 1
+# prochot_ramp_ms = 20
+
+# Optional AMD P-State & CPPC Settings
+# pstate_epp = "balance_performance"
+# pstate_governor = "powersave"
+# scaling_min_freq_mhz = 400
+# scaling_max_freq_mhz = 5535
+# cpu_boost = true
+# dynamic_epp = false
+
+# Optional Raphael RDNA2 iGPU DPM Performance Level
+# igpu_dpm_level = "auto"
+
+# Curve Optimizer offsets (-50 to +10)
+# Leave all three options commented out to keep BIOS Curve Optimizer defaults untouched.
+# 1) All-core uniform offset (applies to all physical cores, including 6-core-per-CCD SKUs):
+# all_core_offset = -10
+# 2) Dense per-core array (Core 0..N-1; non-uniform values require all 8 cores per CCD):
+# core_offsets = [0, 0, 0, 0, 0, 0, 0, 0]
+# 3) Sparse per-core overrides (leave unmentioned cores untouched at BIOS defaults):
+# [curve_optimizer]
+# core_0 = -10

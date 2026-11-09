@@ -96,12 +96,22 @@ impl NativeGuiState {
         // Box 1: EPP Profile Selector
         fb.draw_card_thick(b1x, b1y, box_w, box_h, COL_BG_CARD_ALT, COL_BORDER, bdr);
         let cur_epp = self.snap.pstate.epp.clone();
+        let cfg_epp = self
+            .snap
+            .config
+            .pstate_epp
+            .clone()
+            .unwrap_or_else(|| "BIOS".to_string());
         let epp_w = fb.measure_text_px(&cur_epp, val_fpx, true, true);
         fb.draw_text_px(
             b1x + box_w - epp_w - sc(14),
             b1y + sc(8),
             &cur_epp,
-            COL_EMERALD,
+            if self.snap.config.pstate_epp.is_some() {
+                COL_EMERALD
+            } else {
+                COL_CYAN
+            },
             val_fpx,
             true,
             true,
@@ -123,11 +133,19 @@ impl NativeGuiState {
             ("balance_power", "Bal-Power"),
             ("power", "Power"),
         ];
-        let eb_gap = sc(6);
-        let eb_w = (box_w - sc(28) - 3 * eb_gap) / 4;
+        let eb_gap = sc(5);
+        let eb_w = (box_w - sc(28) - 4 * eb_gap) / 5;
         for (i, (id, lbl)) in epps.iter().enumerate() {
             let ex = b1x + sc(14) + (i as i32) * (eb_w + eb_gap);
-            let active = cur_epp == *id;
+            let is_cfg = self.snap.config.pstate_epp.as_deref() == Some(*id);
+            let is_live = cur_epp == *id;
+            let (bg, bcol, tcol) = if is_cfg {
+                (0x0F2922, COL_EMERALD, COL_EMERALD)
+            } else if is_live {
+                (COL_BG_CARD, COL_CYAN, COL_CYAN)
+            } else {
+                (COL_BG_CARD, COL_BORDER, COL_TEXT_MAIN)
+            };
             self.draw_button_scaled(
                 fb,
                 ex,
@@ -136,18 +154,37 @@ impl NativeGuiState {
                 sc(28),
                 lbl,
                 box_btn_fpx,
-                if active { 0x0F2922 } else { COL_BG_CARD },
-                if active { COL_EMERALD } else { COL_BORDER },
-                if active { COL_EMERALD } else { COL_TEXT_MAIN },
+                bg,
+                bcol,
+                tcol,
                 s,
                 UiAction::SetEpp(id),
             );
         }
+        let epp_unset = self.snap.config.pstate_epp.is_none();
+        let ex_bios = b1x + sc(14) + 4 * (eb_w + eb_gap);
+        self.draw_button_scaled(
+            fb,
+            ex_bios,
+            b1y + sc(40),
+            eb_w,
+            sc(28),
+            "BIOS",
+            box_btn_fpx,
+            COL_BG_CARD,
+            if epp_unset { COL_AMBER } else { COL_BORDER },
+            if epp_unset { COL_AMBER } else { COL_TEXT_MUTED },
+            s,
+            UiAction::ResetEpp,
+        );
         fb.draw_text_fit(
             b1x + sc(14),
             b1y + sc(76),
             box_w - sc(28),
-            "CPPC autonomous hardware energy vs frequency hint across all cores",
+            &format!(
+                "Cfg: {}  •  Live: {}  (Green = saved, Cyan = live, BIOS = unset)",
+                cfg_epp, cur_epp
+            ),
             COL_TEXT_MUTED,
             box_sub_fpx,
             min_fpx,
@@ -163,7 +200,11 @@ impl NativeGuiState {
             b2x + box_w - gov_w - sc(14),
             b1y + sc(8),
             &cur_gov,
-            COL_CYAN,
+            if self.snap.config.pstate_governor.is_some() {
+                COL_CYAN
+            } else {
+                COL_EMERALD
+            },
             val_fpx,
             true,
             true,
@@ -179,62 +220,131 @@ impl NativeGuiState {
             true,
             false,
         );
-        let boost_on = self.snap.pstate.boost_enabled.unwrap_or(true);
-        let dyn_on = self.snap.pstate.dynamic_epp.unwrap_or(false);
-        let gov_btns: [(&str, bool, u32, UiAction); 4] = [
+        let cfg_boost = self.snap.config.cpu_boost;
+        let live_boost = self.snap.pstate.boost_enabled.unwrap_or(true);
+        let cfg_dyn = self.snap.config.dynamic_epp;
+        let live_dyn = self.snap.pstate.dynamic_epp.unwrap_or(false);
+        let boost_lbl = match cfg_boost {
+            Some(true) => "Boost: ON",
+            Some(false) => "Boost: OFF",
+            None => {
+                if live_boost {
+                    "Boost: BIOS(ON)"
+                } else {
+                    "Boost: BIOS(OFF)"
+                }
+            }
+        };
+        let dyn_lbl = match cfg_dyn {
+            Some(true) => "Dyn: ON",
+            Some(false) => "Dyn: OFF",
+            None => {
+                if live_dyn {
+                    "Dyn: BIOS(ON)"
+                } else {
+                    "Dyn: BIOS(OFF)"
+                }
+            }
+        };
+        let r1_w = (box_w - sc(28) - 2 * eb_gap) / 3;
+        let gov_row1: [(&str, bool, bool, u32, UiAction); 3] = [
             (
                 "Gov: powersave",
+                self.snap.config.pstate_governor.as_deref() == Some("powersave"),
                 cur_gov == "powersave",
                 COL_CYAN,
                 UiAction::SetGovernor("powersave"),
             ),
             (
                 "Gov: performance",
+                self.snap.config.pstate_governor.as_deref() == Some("performance"),
                 cur_gov == "performance",
                 COL_AMBER,
                 UiAction::SetGovernor("performance"),
             ),
             (
-                if boost_on { "Boost: ON" } else { "Boost: OFF" },
-                boost_on,
-                COL_EMERALD,
-                UiAction::ToggleCpuBoost,
-            ),
-            (
-                if dyn_on { "DynEPP: ON" } else { "DynEPP: OFF" },
-                dyn_on,
-                COL_PURPLE,
-                UiAction::ToggleDynamicEpp,
+                "Gov: BIOS",
+                self.snap.config.pstate_governor.is_none(),
+                false,
+                COL_AMBER,
+                UiAction::ResetGovernor,
             ),
         ];
-        for (i, (lbl, act, col, action)) in gov_btns.iter().enumerate() {
-            let gx = b2x + sc(14) + (i as i32) * (eb_w + eb_gap);
+        for (i, (lbl, is_cfg, is_live, col, action)) in gov_row1.iter().enumerate() {
+            let gx = b2x + sc(14) + (i as i32) * (r1_w + eb_gap);
+            let bcol = if *is_cfg {
+                *col
+            } else if *is_live {
+                COL_EMERALD
+            } else {
+                COL_BORDER
+            };
+            let tcol = if *is_cfg {
+                *col
+            } else if *is_live {
+                COL_EMERALD
+            } else {
+                COL_TEXT_MUTED
+            };
             self.draw_button_scaled(
                 fb,
                 gx,
-                b1y + sc(40),
-                eb_w,
+                b1y + sc(36),
+                r1_w,
                 sc(28),
                 lbl,
                 box_btn_fpx,
                 COL_BG_CARD,
-                if *act { *col } else { COL_BORDER },
-                if *act { *col } else { COL_TEXT_MUTED },
+                bcol,
+                tcol,
                 s,
                 *action,
             );
         }
-        fb.draw_text_fit(
-            b2x + sc(14),
-            b1y + sc(76),
-            box_w - sc(28),
-            "Use 'powersave' governor so amd-pstate-epp respects non-performance EPP",
-            COL_TEXT_MUTED,
-            box_sub_fpx,
-            min_fpx,
-            false,
-            false,
-        );
+        let r2_w = (box_w - sc(28) - 3 * eb_gap) / 4;
+        let gov_row2: [(&str, bool, u32, UiAction); 4] = [
+            (
+                boost_lbl,
+                cfg_boost.is_some(),
+                COL_EMERALD,
+                UiAction::ToggleCpuBoost,
+            ),
+            (
+                "Boost: BIOS",
+                cfg_boost.is_none(),
+                COL_AMBER,
+                UiAction::ResetCpuBoost,
+            ),
+            (
+                dyn_lbl,
+                cfg_dyn.is_some(),
+                COL_PURPLE,
+                UiAction::ToggleDynamicEpp,
+            ),
+            (
+                "Dyn: BIOS",
+                cfg_dyn.is_none(),
+                COL_AMBER,
+                UiAction::ResetDynamicEpp,
+            ),
+        ];
+        for (i, (lbl, active, col, action)) in gov_row2.iter().enumerate() {
+            let gx = b2x + sc(14) + (i as i32) * (r2_w + eb_gap);
+            self.draw_button_scaled(
+                fb,
+                gx,
+                b1y + sc(68),
+                r2_w,
+                sc(28),
+                lbl,
+                box_btn_fpx,
+                COL_BG_CARD,
+                if *active { *col } else { COL_BORDER },
+                if *active { *col } else { COL_TEXT_MUTED },
+                s,
+                *action,
+            );
+        }
 
         // Row 2: Min & Max Scaling Frequency Sliders
         let b2y = b1y + box_h + sc(12);
@@ -243,7 +353,10 @@ impl NativeGuiState {
 
         // Box 3: Min Frequency
         fb.draw_card_thick(b1x, b2y, box_w, box_h, COL_BG_CARD_ALT, COL_BORDER, bdr);
-        let min_str = format!("{} MHz", self.staged_min_freq_mhz);
+        let min_str = self
+            .staged_min_freq_mhz
+            .map(|v| format!("{} MHz", v))
+            .unwrap_or_else(|| "BIOS".to_string());
         let min_w = fb.measure_text_px(&min_str, val_fpx, true, true);
         fb.draw_text_px(
             b1x + box_w - min_w - sc(14),
@@ -265,13 +378,31 @@ impl NativeGuiState {
             true,
             false,
         );
-        self.draw_slider(
+        self.draw_button_scaled(
             fb,
             b1x + sc(14),
             b2y + sc(40),
-            box_w - sc(28),
+            sc(68),
             sc(26),
-            self.staged_min_freq_mhz as i32,
+            if self.staged_min_freq_mhz.is_some() {
+                "ON"
+            } else {
+                "BIOS"
+            },
+            box_btn_fpx,
+            COL_BG_CARD,
+            COL_CYAN,
+            COL_CYAN,
+            s,
+            UiAction::ToggleMinFreq,
+        );
+        self.draw_slider(
+            fb,
+            b1x + sc(90),
+            b2y + sc(40),
+            box_w - sc(106),
+            sc(26),
+            self.staged_min_freq_mhz.unwrap_or(hw_min as u32) as i32,
             hw_min,
             hw_max,
             COL_CYAN,
@@ -295,7 +426,10 @@ impl NativeGuiState {
 
         // Box 4: Max Frequency
         fb.draw_card_thick(b2x, b2y, box_w, box_h, COL_BG_CARD_ALT, COL_BORDER, bdr);
-        let max_str = format!("{} MHz", self.staged_max_freq_mhz);
+        let max_str = self
+            .staged_max_freq_mhz
+            .map(|v| format!("{} MHz", v))
+            .unwrap_or_else(|| "BIOS".to_string());
         let max_w = fb.measure_text_px(&max_str, val_fpx, true, true);
         fb.draw_text_px(
             b2x + box_w - max_w - sc(14),
@@ -317,13 +451,31 @@ impl NativeGuiState {
             true,
             false,
         );
-        self.draw_slider(
+        self.draw_button_scaled(
             fb,
             b2x + sc(14),
             b2y + sc(40),
-            box_w - sc(28),
+            sc(68),
             sc(26),
-            self.staged_max_freq_mhz as i32,
+            if self.staged_max_freq_mhz.is_some() {
+                "ON"
+            } else {
+                "BIOS"
+            },
+            box_btn_fpx,
+            COL_BG_CARD,
+            COL_EMERALD,
+            COL_EMERALD,
+            s,
+            UiAction::ToggleMaxFreq,
+        );
+        self.draw_slider(
+            fb,
+            b2x + sc(90),
+            b2y + sc(40),
+            box_w - sc(106),
+            sc(26),
+            self.staged_max_freq_mhz.unwrap_or(hw_max as u32) as i32,
             hw_min,
             hw_max,
             COL_EMERALD,
@@ -335,7 +487,7 @@ impl NativeGuiState {
             b2y + sc(74),
             box_w - sc(28),
             &format!(
-                "HW Max Boost: {} MHz  (Click Apply Live / Apply & Save to commit)",
+                "HW Max Boost: {} MHz  (Click Save Config to commit)",
                 hw_max
             ),
             COL_TEXT_MUTED,

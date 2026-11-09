@@ -62,16 +62,16 @@ impl Default for SmuAdvancedTelemetry {
 
 const SMU_ADV_SETUP_STEPS: &[(&str, &str)] = &[
     (
-        "1. Build & Load the Bundled ryzen_smu Kernel Module",
-        "cd /opt/projects/CPUAdjust/driver/ryzen_smu\nmake\nsudo insmod ryzen_smu.ko",
+        "1. Install & Load the ryzen_smu Kernel Module via DKMS",
+        "sudo cp -r driver/ryzen_smu /usr/src/ryzen_smu-0.1.7\nsudo dkms add -m ryzen_smu -v 0.1.7 && sudo dkms build -m ryzen_smu -v 0.1.7 && sudo dkms install -m ryzen_smu -v 0.1.7\nsudo modprobe ryzen_smu\necho \"ryzen_smu\" | sudo tee /etc/modules-load.d/ryzen_smu.conf",
     ),
     (
         "2. Verify Driver Interface & Raphael Codename (20)",
         "ls -la /sys/kernel/ryzen_smu_drv/\ncat /sys/kernel/ryzen_smu_drv/drv_version    # Expected: 0.1.7\ncat /sys/kernel/ryzen_smu_drv/codename       # Expected: 20 (Raphael)",
     ),
     (
-        "3. Install Persistently Across Kernel Updates via DKMS",
-        "sudo cp -r /opt/projects/CPUAdjust/driver/ryzen_smu /usr/src/ryzen_smu-0.1.7\nsudo dkms add -m ryzen_smu -v 0.1.7 && sudo dkms build -m ryzen_smu -v 0.1.7 && sudo dkms install -m ryzen_smu -v 0.1.7\necho \"ryzen_smu\" | sudo tee /etc/modules-load.d/ryzen_smu.conf",
+        "3. Install CPUAdjust Service & Config Permissions",
+        "sudo ./scripts/install.sh\nsudo usermod -aG cpu-adjust $USER   # Re-login so the native GUI can save /etc/cpu-adjust/config.toml",
     ),
     (
         "4. Ensure UEFI / BIOS Prerequisites",
@@ -101,8 +101,16 @@ impl HardwareSubsystem for SmuAdvancedTelemetry {
     }
 }
 
+pub const PM_TABLE_VERSION_RAPHAEL: u32 = 0x0054_0104;
+
 /// Parses raw little-endian float bytes from a Raphael PM Table (`0x00540104`).
 pub fn parse_pm_table_bytes(pm_version: u32, raw_bytes: &[u8]) -> Result<PmTableTelemetry, String> {
+    if pm_version != PM_TABLE_VERSION_RAPHAEL {
+        return Err(format!(
+            "Unsupported PM table version 0x{:08X} (expected Raphael 0x{:08X})",
+            pm_version, PM_TABLE_VERSION_RAPHAEL
+        ));
+    }
     let float_count = raw_bytes.len() / 4;
     if float_count < 349 {
         return Err(format!(

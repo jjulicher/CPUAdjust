@@ -91,9 +91,9 @@ impl HardwareSubsystem for AmdPstateTelemetry {
     }
 }
 
-fn list_cpufreq_policy_dirs() -> Vec<PathBuf> {
-    let root = Path::new("/sys/devices/system/cpu/cpufreq");
-    let Ok(entries) = fs::read_dir(root) else {
+fn list_cpufreq_policy_dirs_at(cpu_root: &Path) -> Vec<PathBuf> {
+    let root = cpu_root.join("cpufreq");
+    let Ok(entries) = fs::read_dir(&root) else {
         return Vec::new();
     };
     let mut dirs: Vec<PathBuf> = entries
@@ -110,11 +110,11 @@ fn list_cpufreq_policy_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Reads AMD P-State & CPPC scaling state from `/sys/devices/system/cpu/amd_pstate/` and `cpufreq/policy0/`.
-pub fn read_amd_pstate_telemetry() -> AmdPstateTelemetry {
+/// Reads AMD P-State & CPPC scaling state from `cpu_root/amd_pstate/` and `cpu_root/cpufreq/policy0/`.
+pub fn read_amd_pstate_telemetry_from(cpu_root: &Path) -> AmdPstateTelemetry {
     let mut t = AmdPstateTelemetry::default();
-    let pstate_dir = Path::new("/sys/devices/system/cpu/amd_pstate");
-    let pol0 = Path::new("/sys/devices/system/cpu/cpufreq/policy0");
+    let pstate_dir = cpu_root.join("amd_pstate");
+    let pol0 = cpu_root.join("cpufreq/policy0");
 
     let read_str = |p: PathBuf| -> Option<String> {
         fs::read_to_string(p).ok().map(|s| s.trim().to_string())
@@ -182,7 +182,7 @@ pub fn read_amd_pstate_telemetry() -> AmdPstateTelemetry {
         t.lowest_nonlinear_freq_mhz = nl;
     }
     if let Some(b) = read_str(pol0.join("boost"))
-        .or_else(|| read_str(PathBuf::from("/sys/devices/system/cpu/cpufreq/boost")))
+        .or_else(|| read_str(cpu_root.join("cpufreq/boost")))
     {
         t.boost_enabled = Some(b == "1" || b.eq_ignore_ascii_case("enabled"));
     }
@@ -191,9 +191,11 @@ pub fn read_amd_pstate_telemetry() -> AmdPstateTelemetry {
 }
 
 /// Sets the AMD P-State Energy Performance Preference (`performance`, `balance_performance`, `balance_power`, `power`)
-/// across all CPU policies. Automatically switches `scaling_governor` to `powersave` when selecting a non-performance
-/// EPP profile (since `amd-pstate-epp` locks EPP to `performance` when the `performance` governor is active).
-pub fn set_amd_pstate_epp(epp: &str) -> Result<(), String> {
+/// across all CPU policies under `cpu_root`.
+///
+/// Does NOT silently modify `scaling_governor`: if `epp != "performance"` and any policy's governor
+/// is currently `"performance"`, returns a clear error explaining that `pstate_governor` must be `"powersave"`.
+pub fn set_amd_pstate_epp_at(cpu_root: &Path, epp: &str) -> Result<(), String> {
     let valid = ["performance", "balance_performance", "balance_power", "power"];
     if !valid.contains(&epp) {
         return Err(format!(
@@ -201,31 +203,44 @@ pub fn set_amd_pstate_epp(epp: &str) -> Result<(), String> {
             epp
         ));
     }
-    let policies = list_cpufreq_policy_dirs();
+    let policies = list_cpufreq_policy_dirs_at(cpu_root);
     if policies.is_empty() {
-        return Err(
-            "amd_pstate cpufreq policies not found in /sys/devices/system/cpu/cpufreq/".to_string(),
-        );
+        return Err(format!(
+            "amd_pstate cpufreq policies not found in {}/cpufreq/",
+            cpu_root.display()
+        ));
     }
+    // Pre-check every policy before modifying any policy file so we never leave policies partially updated.
     for pol in &policies {
         if epp != "performance" {
             if let Ok(cur_gov) = fs::read_to_string(pol.join("scaling_governor")) {
                 if cur_gov.trim() == "performance" {
-                    let _ = fs::write(pol.join("scaling_governor"), "powersave\n");
+                    return Err(format!(
+                        "Cannot set pstate_epp to '{}' while scaling_governor is 'performance' on {} (set pstate_governor = \"powersave\" first)",
+                        epp,
+                        pol.display()
+                    ));
                 }
             }
         }
         let epp_path = pol.join("energy_performance_preference");
-        if epp_path.exists() {
-            fs::write(&epp_path, format!("{}\n", epp))
-                .map_err(|e| format!("Failed to write {}: {}", epp_path.display(), e))?;
+        if !epp_path.exists() {
+            return Err(format!(
+                "EPP sysfs file not found at {}",
+                epp_path.display()
+            ));
         }
+    }
+    for pol in &policies {
+        let epp_path = pol.join("energy_performance_preference");
+        fs::write(&epp_path, format!("{}\n", epp))
+            .map_err(|e| format!("Failed to write {}: {}", epp_path.display(), e))?;
     }
     Ok(())
 }
 
-/// Sets the CPU scaling governor (`powersave` or `performance`) across all CPU policies.
-pub fn set_amd_pstate_governor(governor: &str) -> Result<(), String> {
+/// Sets the CPU scaling governor across all CPU policies under `cpu_root`.
+pub fn set_amd_pstate_governor_at(cpu_root: &Path, governor: &str) -> Result<(), String> {
     let valid = [
         "powersave",
         "performance",
@@ -237,9 +252,12 @@ pub fn set_amd_pstate_governor(governor: &str) -> Result<(), String> {
     if !valid.contains(&governor) {
         return Err(format!("Unsupported scaling_governor '{}'", governor));
     }
-    let policies = list_cpufreq_policy_dirs();
+    let policies = list_cpufreq_policy_dirs_at(cpu_root);
     if policies.is_empty() {
-        return Err("No cpufreq policy directories found".to_string());
+        return Err(format!(
+            "No cpufreq policy directories found under {}/cpufreq/",
+            cpu_root.display()
+        ));
     }
     for pol in &policies {
         let p = pol.join("scaling_governor");
@@ -249,17 +267,20 @@ pub fn set_amd_pstate_governor(governor: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Sets the minimum and/or maximum scaling frequencies (in MHz) across all CPU policies.
-pub fn set_amd_pstate_freq_limits_mhz(
+/// Sets the minimum and/or maximum scaling frequencies (in MHz) across all CPU policies under `cpu_root`.
+pub fn set_amd_pstate_freq_limits_mhz_at(
+    cpu_root: &Path,
     min_mhz: Option<u32>,
     max_mhz: Option<u32>,
 ) -> Result<(), String> {
-    let cur = read_amd_pstate_telemetry();
+    let cur = read_amd_pstate_telemetry_from(cpu_root);
     if !cur.active {
         return Err("amd_pstate is not active".to_string());
     }
-    let hw_min = cur.cpuinfo_min_freq_mhz.max(400);
-    let hw_max = cur.cpuinfo_max_freq_mhz.max(5550);
+    let raw_min = cur.cpuinfo_min_freq_mhz.max(400);
+    let raw_max = cur.cpuinfo_max_freq_mhz.max(5550);
+    let hw_min = raw_min.min(raw_max);
+    let hw_max = raw_min.max(raw_max);
 
     let target_min = min_mhz
         .unwrap_or(cur.scaling_min_freq_mhz)
@@ -277,7 +298,13 @@ pub fn set_amd_pstate_freq_limits_mhz(
     let min_khz_str = format!("{}\n", target_min * 1000);
     let max_khz_str = format!("{}\n", target_max * 1000);
 
-    let policies = list_cpufreq_policy_dirs();
+    let policies = list_cpufreq_policy_dirs_at(cpu_root);
+    if policies.is_empty() {
+        return Err(format!(
+            "No cpufreq policy directories found under {}/cpufreq/",
+            cpu_root.display()
+        ));
+    }
     for pol in &policies {
         let min_p = pol.join("scaling_min_freq");
         let max_p = pol.join("scaling_max_freq");
@@ -304,15 +331,15 @@ pub fn set_amd_pstate_freq_limits_mhz(
     Ok(())
 }
 
-/// Enables or disables Core Performance Boost (`boost` = `1` or `0`) across all policies.
-pub fn set_amd_pstate_boost(enabled: bool) -> Result<(), String> {
+/// Enables or disables Core Performance Boost (`boost` = `1` or `0`) across all policies under `cpu_root`.
+pub fn set_amd_pstate_boost_at(cpu_root: &Path, enabled: bool) -> Result<(), String> {
     let val = if enabled { "1\n" } else { "0\n" };
-    let global_boost = Path::new("/sys/devices/system/cpu/cpufreq/boost");
+    let global_boost = cpu_root.join("cpufreq/boost");
     let mut wrote_any = false;
-    if global_boost.exists() && fs::write(global_boost, val).is_ok() {
+    if global_boost.exists() && fs::write(&global_boost, val).is_ok() {
         wrote_any = true;
     }
-    for pol in list_cpufreq_policy_dirs() {
+    for pol in list_cpufreq_policy_dirs_at(cpu_root) {
         let bp = pol.join("boost");
         if bp.exists() {
             fs::write(&bp, val).map_err(|e| format!("Failed to write {}: {}", bp.display(), e))?;
@@ -325,34 +352,20 @@ pub fn set_amd_pstate_boost(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Enables or disables AMD P-State `dynamic_epp` (`/sys/devices/system/cpu/amd_pstate/dynamic_epp`).
-pub fn set_amd_pstate_dynamic_epp(enabled: bool) -> Result<(), String> {
-    let path = Path::new("/sys/devices/system/cpu/amd_pstate/dynamic_epp");
+/// Enables or disables AMD P-State `dynamic_epp` under `cpu_root/amd_pstate/dynamic_epp`.
+pub fn set_amd_pstate_dynamic_epp_at(cpu_root: &Path, enabled: bool) -> Result<(), String> {
+    let path = cpu_root.join("amd_pstate/dynamic_epp");
     if !path.exists() {
-        return Err(
-            "/sys/devices/system/cpu/amd_pstate/dynamic_epp not available on this kernel"
-                .to_string(),
-        );
+        return Err(format!(
+            "{} not available on this kernel",
+            path.display()
+        ));
     }
     let val = if enabled { "enabled\n" } else { "disabled\n" };
-    if fs::write(path, val).is_err() {
+    if fs::write(&path, val).is_err() {
         let num_val = if enabled { "1\n" } else { "0\n" };
-        fs::write(path, num_val)
+        fs::write(&path, num_val)
             .map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
     }
     Ok(())
-}
-
-/// Sets AMD P-State driver operation mode (`active`, `guided`, or `passive`) in `/sys/devices/system/cpu/amd_pstate/status`.
-pub fn set_amd_pstate_status(mode: &str) -> Result<(), String> {
-    let valid = ["active", "guided", "passive"];
-    if !valid.contains(&mode) {
-        return Err(format!(
-            "Invalid amd_pstate mode '{}'. Valid modes: active, guided, passive",
-            mode
-        ));
-    }
-    let path = Path::new("/sys/devices/system/cpu/amd_pstate/status");
-    fs::write(path, format!("{}\n", mode))
-        .map_err(|e| format!("Failed to write {}: {}", path.display(), e))
 }

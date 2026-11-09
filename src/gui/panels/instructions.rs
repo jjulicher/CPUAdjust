@@ -100,7 +100,7 @@ impl NativeGuiState {
             ban_x + sc(14),
             ban_y + sc(26),
             ban_w - sc(28),
-            "Follow the steps below to enable or verify this AMD hardware subsystem on Linux:",
+            "Native GUI writes /etc/cpu-adjust/config.toml (run sudo ./scripts/install.sh & add user to 'cpu-adjust' group); cpu-adjust.service applies changes.",
             COL_TEXT_MUTED,
             fpx(12.5).min(row_cap(15.5)),
             min_fpx,

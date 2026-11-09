@@ -2,9 +2,8 @@ use std::path::PathBuf;
 
 use crate::config::CpuAdjustConfig;
 use crate::smu::{
-    cppc_tier_info, detect_board_name, detect_cpu_model_name, detect_num_cores,
-    read_amd_pstate_telemetry, read_igpu_telemetry, AmdPstateTelemetry, BoardTelemetry,
-    IgpuTelemetry, PmTableTelemetry, SmuAdvancedTelemetry, SmuInfo, MAX_RYZEN_CORES,
+    cppc_tier_info, AmdPstateTelemetry, BoardTelemetry, IgpuTelemetry, PmTableTelemetry,
+    SmuAdvancedTelemetry, SmuInfo, MAX_RYZEN_CORES,
 };
 
 use super::{CoreStatusSnapshot, HistoryPoint, SystemSnapshot};
@@ -62,6 +61,25 @@ fn fmt_opt_str(v: Option<&str>) -> String {
 pub fn snapshot_to_json(snap: &SystemSnapshot) -> String {
     let mut s = String::with_capacity(12288);
     s.push_str("{\"ok\":true,");
+    s.push_str(&format!("\"from_daemon\":{},", snap.from_daemon));
+    s.push_str(&format!(
+        "\"boot_baseline_co_available\":{},\"boot_baseline_limits_available\":{},",
+        snap.boot_baseline_co_available, snap.boot_baseline_limits_available
+    ));
+    s.push_str(&format!(
+        "\"config_mtime_ms\":{},\"applied_config_mtime_ms\":{},\"applied_at_ms\":{},\"apply_status\":\"{}\",",
+        snap.config_mtime_ms,
+        snap.applied_config_mtime_ms,
+        snap.applied_at_ms,
+        json_escape(&snap.apply_status)
+    ));
+    let errs_json = snap
+        .apply_errors
+        .iter()
+        .map(|e| format!("\"{}\"", json_escape(e)))
+        .collect::<Vec<_>>()
+        .join(",");
+    s.push_str(&format!("\"apply_errors\":[{}],", errs_json));
     s.push_str(&format!("\"drv_loaded\":{},", snap.drv_loaded));
     if let Some(ref info) = snap.smu_info {
         s.push_str(&format!(
@@ -76,17 +94,11 @@ pub fn snapshot_to_json(snap: &SystemSnapshot) -> String {
     }
     let pm_ver = snap.pm_table.as_ref().map(|p| p.pm_version).unwrap_or(0);
     s.push_str(&format!("\"pm_version\":\"0x{:08X}\",", pm_ver));
-    s.push_str(&format!(
-        "\"num_cores\":{},",
-        snap.cores.len().max(detect_num_cores())
-    ));
-    s.push_str(&format!(
-        "\"cpu_name\":\"{}\",",
-        json_escape(detect_cpu_model_name())
-    ));
+    s.push_str(&format!("\"num_cores\":{},", snap.cores.len()));
+    s.push_str(&format!("\"cpu_name\":\"{}\",", json_escape(&snap.cpu_name)));
     s.push_str(&format!(
         "\"board_name\":\"{}\",",
-        json_escape(detect_board_name())
+        json_escape(&snap.board_name)
     ));
 
     let tctl_c = snap
@@ -99,8 +111,7 @@ pub fn snapshot_to_json(snap: &SystemSnapshot) -> String {
         .as_ref()
         .map(|p| p.tctl_limit_c)
         .filter(|&v| v > 0.0)
-        .or_else(|| snap.config.tctl_max_c.map(|v| v as f32))
-        .unwrap_or(95.0);
+        .or_else(|| snap.config.tctl_max_c.map(|v| v as f32));
 
     let ppt_value_w = snap
         .pm_table
@@ -144,10 +155,10 @@ pub fn snapshot_to_json(snap: &SystemSnapshot) -> String {
     let mclk_mhz = snap.pm_table.as_ref().map(|p| p.mclk_mhz);
 
     s.push_str(&format!(
-        "\"tctl_c\":{},\"tccd1_c\":{},\"tctl_limit_c\":{:.1},",
+        "\"tctl_c\":{},\"tccd1_c\":{},\"tctl_limit_c\":{},",
         fmt_opt_f32(tctl_c),
         fmt_opt_f32(tccd1_c),
-        tctl_limit_c
+        fmt_opt_f32(tctl_limit_c)
     ));
     s.push_str(&format!(
         "\"ppt_value_w\":{},\"ppt_limit_w\":{},\"tdc_value_a\":{},\"tdc_limit_a\":{},\"edc_value_a\":{},\"edc_limit_a\":{},",
@@ -290,15 +301,24 @@ pub fn snapshot_to_json(snap: &SystemSnapshot) -> String {
         .map(|v| v.to_string())
         .collect::<Vec<_>>()
         .join(",");
+    let sparse_json = snap
+        .config
+        .sparse_core_offsets
+        .iter()
+        .map(|(k, v)| format!("\"core_{}\":{}", k, v))
+        .collect::<Vec<_>>()
+        .join(",");
     s.push_str(&format!(
-        "\"config\":{{\"path\":\"{}\",\"tctl_max_c\":{},\"ppt_limit_w\":{},\"tdc_limit_a\":{},\"edc_limit_a\":{},\"poll_interval_secs\":{},\"core_offsets\":[{}],\"gfx_co_margin\":{},\"tdc_soc_limit_a\":{},\"edc_soc_limit_a\":{},\"pbo_scalar\":{},\"prochot_ramp_ms\":{},\"pstate_epp\":{},\"pstate_governor\":{},\"scaling_min_freq_mhz\":{},\"scaling_max_freq_mhz\":{},\"cpu_boost\":{},\"dynamic_epp\":{},\"igpu_dpm_level\":{}}},",
+        "\"config\":{{\"path\":\"{}\",\"tctl_max_c\":{},\"ppt_limit_w\":{},\"tdc_limit_a\":{},\"edc_limit_a\":{},\"poll_interval_secs\":{},\"all_core_offset\":{},\"core_offsets\":[{}],\"sparse_core_offsets\":{{{}}},\"gfx_co_margin\":{},\"tdc_soc_limit_a\":{},\"edc_soc_limit_a\":{},\"pbo_scalar\":{},\"prochot_ramp_ms\":{},\"pstate_epp\":{},\"pstate_governor\":{},\"scaling_min_freq_mhz\":{},\"scaling_max_freq_mhz\":{},\"cpu_boost\":{},\"dynamic_epp\":{},\"igpu_dpm_level\":{}}},",
         json_escape(&snap.config_path.display().to_string()),
         fmt_opt_u32(snap.config.tctl_max_c),
         fmt_opt_u32(snap.config.ppt_limit_w),
         fmt_opt_u32(snap.config.tdc_limit_a),
         fmt_opt_u32(snap.config.edc_limit_a),
         snap.config.poll_interval_secs,
+        fmt_opt_i16(snap.config.all_core_offset),
         offsets_json,
+        sparse_json,
         fmt_opt_i16(snap.config.gfx_co_margin),
         fmt_opt_u32(snap.config.tdc_soc_limit_a),
         fmt_opt_u32(snap.config.edc_soc_limit_a),
@@ -332,8 +352,8 @@ pub fn snapshot_to_json(snap: &SystemSnapshot) -> String {
             c.voltage_v,
             c.power_w,
             c.c0_pct,
-            c.live_co,
-            c.saved_co
+            fmt_opt_i16(c.live_co_opt),
+            fmt_opt_i16(c.saved_co_opt)
         ));
     }
     s.push_str("],");
@@ -361,84 +381,36 @@ pub fn snapshot_to_json(snap: &SystemSnapshot) -> String {
     s
 }
 
-/// Minimal, safe JSON field extractors for flat request objects
-pub fn extract_json_i64(body: &str, key: &str) -> Option<i64> {
-    let pattern = format!("\"{}\"", key);
-    let idx = body.find(&pattern)?;
-    let after_key = &body[idx + pattern.len()..];
-    let colon_idx = after_key.find(':')?;
-    let val_part = after_key[colon_idx + 1..].trim_start();
-    if val_part.starts_with("null") {
-        return None;
-    }
-    let val_part = val_part.strip_prefix('"').unwrap_or(val_part);
-    let end = val_part
-        .find(|c: char| !c.is_ascii_digit() && c != '-' && c != '+')
-        .unwrap_or(val_part.len());
-    val_part[..end].parse::<i64>().ok()
-}
-
-pub fn extract_json_bool(body: &str, key: &str) -> Option<bool> {
-    let pattern = format!("\"{}\"", key);
-    let idx = body.find(&pattern)?;
-    let after_key = &body[idx + pattern.len()..];
-    let colon_idx = after_key.find(':')?;
-    let val_part = after_key[colon_idx + 1..].trim_start();
-    if val_part.starts_with("true") {
-        Some(true)
-    } else if val_part.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-pub fn extract_json_str(body: &str, key: &str) -> Option<String> {
-    let pattern = format!("\"{}\"", key);
-    let idx = body.find(&pattern)?;
-    let after_key = &body[idx + pattern.len()..];
-    let colon_idx = after_key.find(':')?;
-    let val_part = after_key[colon_idx + 1..].trim_start();
-    let rest = val_part.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-pub fn extract_json_i16_array(body: &str, key: &str) -> Option<Vec<i16>> {
-    let pattern = format!("\"{}\"", key);
-    let idx = body.find(&pattern)?;
-    let after_key = &body[idx + pattern.len()..];
-    let open_bracket = after_key.find('[')?;
-    let rest = &after_key[open_bracket + 1..];
-    let close_bracket = rest.find(']')?;
-    let inner = &rest[..close_bracket];
-    let mut out = Vec::new();
-    for part in inner.split(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        out.push(trimmed.parse::<i16>().ok()?);
-    }
-    Some(out)
-}
-
-pub fn is_field_explicit_null(body: &str, key: &str) -> bool {
-    let pattern = format!("\"{}\"", key);
-    let Some(idx) = body.find(&pattern) else {
-        return false;
-    };
-    let after_key = &body[idx + pattern.len()..];
-    let Some(colon_idx) = after_key.find(':') else {
-        return false;
-    };
-    after_key[colon_idx + 1..].trim_start().starts_with("null")
-}
-
 /// Serializes `SystemSnapshot` to a compact line-oriented `key=value` format for fast native Rust GUI/TUI IPC.
 pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
     let mut out = String::with_capacity(6144);
     out.push_str(&format!("drv_loaded={}\n", snap.drv_loaded));
+    out.push_str(&format!(
+        "cpu_name={}\n",
+        snap.cpu_name.replace(['\n', '\r'], " ")
+    ));
+    out.push_str(&format!(
+        "board_name={}\n",
+        snap.board_name.replace(['\n', '\r'], " ")
+    ));
+    out.push_str(&format!(
+        "apply_state={}|{}|{}|{}|{}\n",
+        snap.from_daemon,
+        snap.config_mtime_ms,
+        snap.applied_config_mtime_ms,
+        snap.applied_at_ms,
+        snap.apply_status.replace(['|', '\n', '\r'], " ")
+    ));
+    out.push_str(&format!(
+        "boot_baseline={}|{}\n",
+        snap.boot_baseline_co_available, snap.boot_baseline_limits_available
+    ));
+    for err in &snap.apply_errors {
+        out.push_str(&format!(
+            "apply_err={}\n",
+            err.replace(['\n', '\r'], " ")
+        ));
+    }
     if let Some(ref info) = snap.smu_info {
         out.push_str(&format!(
             "smu_info={}|{}|{}|{}\n",
@@ -538,8 +510,15 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
         .map(|v| v.to_string())
         .collect::<Vec<_>>()
         .join(",");
+    let sparse_csv = snap
+        .config
+        .sparse_core_offsets
+        .iter()
+        .map(|(k, v)| format!("{}:{}", k, v))
+        .collect::<Vec<_>>()
+        .join(",");
     out.push_str(&format!(
-        "config={}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+        "config={}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
         snap.config.tctl_max_c.unwrap_or(0),
         snap.config.ppt_limit_w.unwrap_or(0),
         snap.config.tdc_limit_a.unwrap_or(0),
@@ -558,8 +537,18 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
         snap.config.cpu_boost.map(|v| v.to_string()).unwrap_or_default(),
         snap.config.dynamic_epp.map(|v| v.to_string()).unwrap_or_default(),
         snap.config.igpu_dpm_level.as_deref().unwrap_or(""),
+        snap.config.all_core_offset.map(|v| v.to_string()).unwrap_or_default(),
+        sparse_csv,
     ));
     for c in &snap.cores {
+        let live_str = c
+            .live_co_opt
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let saved_str = c
+            .saved_co_opt
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "none".to_string());
         out.push_str(&format!(
             "core={}|{}|{}|{}|{}|{:.1}|{:.3}|{:.2}|{:.1}|{}|{}\n",
             c.core_id,
@@ -571,8 +560,8 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
             c.voltage_v,
             c.power_w,
             c.c0_pct,
-            c.live_co,
-            c.saved_co
+            live_str,
+            saved_str
         ));
     }
     for h in &snap.history {
@@ -592,9 +581,19 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
     out
 }
 
-/// Parses the compact `key=value` format back into a `SystemSnapshot`.
+/// Parses the compact `key=value` format back into a `SystemSnapshot` without reading `/sys`.
 pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
     let mut drv_loaded = false;
+    let mut cpu_name = "AMD Ryzen 7000 Series".to_string();
+    let mut board_name = "AMD AM5 Platform".to_string();
+    let mut from_daemon = true;
+    let mut boot_baseline_co_available = false;
+    let mut boot_baseline_limits_available = false;
+    let mut config_mtime_ms = 0u64;
+    let mut applied_config_mtime_ms = 0u64;
+    let mut applied_at_ms = 0u64;
+    let mut apply_status = "ok".to_string();
+    let mut apply_errors = Vec::new();
     let mut smu_info = None;
     let mut pm_table: Option<PmTableTelemetry> = None;
     let mut board = BoardTelemetry::default();
@@ -603,7 +602,7 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
     let mut igpu_opt: Option<IgpuTelemetry> = None;
     let mut config_path = PathBuf::from(crate::config::DEFAULT_CONFIG_PATH);
     let mut config = CpuAdjustConfig::default();
-    let mut cores = Vec::with_capacity(detect_num_cores());
+    let mut cores = Vec::new();
     let mut history = Vec::new();
 
     for line in text.lines() {
@@ -612,6 +611,30 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
         };
         match k {
             "drv_loaded" => drv_loaded = v == "true",
+            "cpu_name" => cpu_name = v.to_string(),
+            "board_name" => board_name = v.to_string(),
+            "apply_state" => {
+                let p: Vec<&str> = v.split('|').collect();
+                if p.len() >= 5 {
+                    from_daemon = p[0] == "true";
+                    config_mtime_ms = p[1].parse().unwrap_or(0);
+                    applied_config_mtime_ms = p[2].parse().unwrap_or(0);
+                    applied_at_ms = p[3].parse().unwrap_or(0);
+                    apply_status = p[4].to_string();
+                }
+            }
+            "apply_err" => {
+                if !v.is_empty() {
+                    apply_errors.push(v.to_string());
+                }
+            }
+            "boot_baseline" => {
+                let p: Vec<&str> = v.split('|').collect();
+                if p.len() >= 2 {
+                    boot_baseline_co_available = p[0] == "true";
+                    boot_baseline_limits_available = p[1] == "true";
+                }
+            }
             "smu_info" => {
                 let p: Vec<&str> = v.split('|').collect();
                 if p.len() >= 4 {
@@ -686,7 +709,7 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
             "pstate" => {
                 let p: Vec<&str> = v.split('|').collect();
                 if p.len() >= 13 {
-                    let mut pst = read_amd_pstate_telemetry();
+                    let mut pst = AmdPstateTelemetry::default();
                     pst.active = p[0] == "true";
                     pst.status = p[1].to_string();
                     pst.scaling_driver = p[2].to_string();
@@ -707,7 +730,7 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
             "igpu" => {
                 let p: Vec<&str> = v.split('|').collect();
                 if p.len() >= 15 {
-                    let mut ig = read_igpu_telemetry(&board);
+                    let mut ig = IgpuTelemetry::default();
                     ig.active = p[0] == "true";
                     ig.card_name = p[1].to_string();
                     ig.pci_id = p[2].to_string();
@@ -751,14 +774,14 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
                     let edc = p[3].parse::<u32>().unwrap_or(0);
                     config.edc_limit_a = if edc > 0 { Some(edc) } else { None };
                     config.poll_interval_secs = p[4].parse::<u64>().unwrap_or(60);
-                    let parsed_offsets: Vec<i16> = p[5]
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.parse().unwrap_or(-10))
-                        .collect();
-                    if !parsed_offsets.is_empty() {
-                        config.core_offsets = parsed_offsets;
+                    let mut parsed_offsets = Vec::new();
+                    for s in p[5].split(',').filter(|s| !s.is_empty()) {
+                        let v_i16 = s
+                            .parse::<i16>()
+                            .map_err(|e| format!("Invalid core_offset '{}' in KV: {}", s, e))?;
+                        parsed_offsets.push(v_i16);
                     }
+                    config.core_offsets = parsed_offsets;
                 }
                 if p.len() >= 18 {
                     config.gfx_co_margin = p[6].parse().ok();
@@ -786,6 +809,17 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
                         Some(p[17].to_string())
                     };
                 }
+                if p.len() >= 20 {
+                    config.all_core_offset = p[18].parse().ok();
+                    config.sparse_core_offsets.clear();
+                    for entry in p[19].split(',').filter(|s| !s.is_empty()) {
+                        if let Some((idx_s, val_s)) = entry.split_once(':') {
+                            if let (Ok(idx), Ok(val)) = (idx_s.parse::<usize>(), val_s.parse::<i16>()) {
+                                config.sparse_core_offsets.insert(idx, val);
+                            }
+                        }
+                    }
+                }
             }
             "core" => {
                 let p: Vec<&str> = v.split('|').collect();
@@ -809,6 +843,16 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
                             pm.core_c0_pct[core_id] = c0_pct;
                         }
                     }
+                    let live_co_opt = if p[9].is_empty() || p[9].eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        p[9].parse::<i16>().ok()
+                    };
+                    let saved_co_opt = if p[10].is_empty() || p[10].eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        p[10].parse::<i16>().ok()
+                    };
                     cores.push(CoreStatusSnapshot {
                         core_id,
                         threads: p[1].to_string(),
@@ -821,8 +865,8 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
                         voltage_v,
                         power_w,
                         c0_pct,
-                        live_co: p[9].parse().unwrap_or(0),
-                        saved_co: p[10].parse().unwrap_or(0),
+                        live_co_opt,
+                        saved_co_opt,
                     });
                 }
             }
@@ -833,7 +877,7 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
                         ts_ms: p[0].parse().unwrap_or(0),
                         tctl_c: p[1].parse().unwrap_or(0.0),
                         tccd1_c: p[2].parse().unwrap_or(0.0),
-                        tctl_limit_c: p[3].parse().unwrap_or(90.0),
+                        tctl_limit_c: p[3].parse().unwrap_or(95.0),
                         ppt_w: p[4].parse().unwrap_or(0.0),
                         max_freq_mhz: p[5].parse().unwrap_or(0),
                         avg_freq_mhz: p[6].parse().unwrap_or(0),
@@ -850,38 +894,34 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
         return Err("Empty cores list in KV response".to_string());
     }
 
-    let smu_adv = smu_adv_opt.unwrap_or_else(|| {
-        let fclk_mhz = pm_table.as_ref().map(|p| p.fclk_mhz);
-        let uclk_mhz = pm_table.as_ref().map(|p| p.uclk_mhz);
-        let mclk_mhz = pm_table.as_ref().map(|p| p.mclk_mhz);
-        let vddcr_soc_v = pm_table
-            .as_ref()
-            .map(|p| p.vddcr_soc_v)
-            .filter(|&v| v > 0.1)
-            .or_else(|| board.vddnb_mv.map(|mv| mv as f32 / 1000.0));
-        let coupled_mode = match (uclk_mhz, mclk_mhz) {
-            (Some(u), Some(m)) if m > 100.0 => (u - m).abs() < 50.0,
-            _ => true,
-        };
-        SmuAdvancedTelemetry {
-            active: drv_loaded,
-            gfx_co_margin: config.gfx_co_margin.or(Some(0)),
-            pbo_scalar: config.pbo_scalar.or(Some(1)),
-            tdc_soc_limit_a: config.tdc_soc_limit_a,
-            edc_soc_limit_a: config.edc_soc_limit_a,
-            prochot_ramp_ms: config.prochot_ramp_ms,
-            fclk_mhz,
-            uclk_mhz,
-            mclk_mhz,
-            vddcr_soc_v,
-            coupled_mode,
-        }
+    let smu_adv = smu_adv_opt.unwrap_or_else(|| SmuAdvancedTelemetry {
+        active: drv_loaded,
+        gfx_co_margin: None,
+        pbo_scalar: None,
+        tdc_soc_limit_a: config.tdc_soc_limit_a,
+        edc_soc_limit_a: config.edc_soc_limit_a,
+        prochot_ramp_ms: config.prochot_ramp_ms,
+        fclk_mhz: pm_table.as_ref().map(|p| p.fclk_mhz),
+        uclk_mhz: pm_table.as_ref().map(|p| p.uclk_mhz),
+        mclk_mhz: pm_table.as_ref().map(|p| p.mclk_mhz),
+        vddcr_soc_v: pm_table.as_ref().map(|p| p.vddcr_soc_v),
+        coupled_mode: true,
     });
-    let pstate = pstate_opt.unwrap_or_else(read_amd_pstate_telemetry);
-    let igpu = igpu_opt.unwrap_or_else(|| read_igpu_telemetry(&board));
+    let pstate = pstate_opt.unwrap_or_default();
+    let igpu = igpu_opt.unwrap_or_default();
 
     Ok(SystemSnapshot {
         drv_loaded,
+        cpu_name,
+        board_name,
+        from_daemon,
+        boot_baseline_co_available,
+        boot_baseline_limits_available,
+        config_mtime_ms,
+        applied_config_mtime_ms,
+        applied_at_ms,
+        apply_status,
+        apply_errors,
         smu_info,
         pm_table,
         board,

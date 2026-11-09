@@ -1,9 +1,15 @@
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::server::{BackendClient, DEFAULT_HTTP_ADDR};
-use crate::smu::{detect_cpu_model_name, detect_num_cores, RyzenSmu};
+use crate::config::{config_permission_hint, ConfigUpdateError, CpuAdjustConfig};
+use crate::server::{
+    file_mtime_ms, paths_match, BackendClient, SystemSnapshot, DEFAULT_HTTP_ADDR,
+};
+use crate::smu::{
+    apply_config, is_effective_root, validate_config_topology, DirectApplyLockOutcome, RyzenSmu,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -74,46 +80,111 @@ impl Drop for RawTermGuard {
     }
 }
 
+/// Loads the effective config to seed the TUI's staged values:
+/// If the daemon watches a different file than `config_path`, loads the local `config_path`
+/// directly so the user never edits values taken from the daemon's other file (#39).
+fn resolve_tui_seed_config(snap: &SystemSnapshot, config_path: &Path) -> CpuAdjustConfig {
+    if snap.from_daemon && !paths_match(&snap.config_path, config_path) {
+        if config_path.exists() {
+            if let Ok(local_cfg) = CpuAdjustConfig::load_from_path(config_path) {
+                return local_cfg;
+            }
+        }
+        return CpuAdjustConfig::default();
+    }
+    snap.config.clone()
+}
+
+fn seed_staged_from_config(
+    cfg: &CpuAdjustConfig,
+    num_cores: usize,
+) -> (Vec<Option<i16>>, Option<i16>, Option<u32>) {
+    let mut staged_co = vec![None; num_cores];
+    for (i, slot) in staged_co.iter_mut().enumerate() {
+        *slot = cfg.effective_core_offset(i);
+    }
+    (staged_co, cfg.all_core_offset, cfg.tctl_max_c)
+}
+
 pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
-    let client = BackendClient::new(DEFAULT_HTTP_ADDR, smu.clone(), config_path);
+    let addr =
+        std::env::var("CPU_ADJUST_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
+    let client = BackendClient::new(&addr, smu.clone(), config_path);
     let _guard = RawTermGuard::new();
 
     let mut snap = client.fetch_snapshot();
-    let cpu_model = detect_cpu_model_name();
-    let num_cores = snap.cores.len().max(detect_num_cores()).max(1);
-    let mut staged_co = vec![-10i16; num_cores];
-    for c in &snap.cores {
-        if c.core_id < staged_co.len() {
-            staged_co[c.core_id] = c.live_co;
-        }
-    }
-    let mut staged_tctl = snap.config.tctl_max_c.unwrap_or(90);
+    let cpu_model = snap.cpu_name.clone();
+    let num_cores = snap.cores.len().max(smu.num_cores()).max(1);
+    let init_seed_cfg = resolve_tui_seed_config(&snap, config_path);
+    let (mut staged_co, mut staged_all_co, mut staged_tctl) =
+        seed_staged_from_config(&init_seed_cfg, num_cores);
+
     let row_all_core = num_cores;
     let row_tctl = num_cores + 1;
     let total_rows = num_cores + 2;
     let mut selected_row: usize = 0;
-    let mut has_edits = false;
-    let mut status_msg = format!(
-        "Connected (Web UI also live at http://{}). Arrows/jk: select, -/+: adjust, a: Apply & Save, 1-4: Presets, q: Quit",
-        DEFAULT_HTTP_ADDR
-    );
+    let mut dirty_cores: BTreeSet<usize> = BTreeSet::new();
+    let mut all_co_dirty = false;
+    let mut co_reset_to_bios = false;
+    let mut tctl_dirty = false;
+    let mut pending_force_reset =
+        config_path.exists() && CpuAdjustConfig::load_from_path(config_path).is_err();
+    let mut last_saved_mtime = file_mtime_ms(config_path);
+    let (_, init_summary) = snap.apply_state_summary(last_saved_mtime);
+    let mut status_msg = if snap.from_daemon && !paths_match(&snap.config_path, config_path) {
+        format!(
+            "Warning: daemon watches {}, you are editing {} | Arrows/jk: select, -/+: adjust, u: BIOS unset, s/a: Save, 1-4: Presets, q: Quit",
+            snap.config_path.display(),
+            config_path.display()
+        )
+    } else {
+        format!(
+            "{} | Arrows/jk: select, -/+: adjust, u: BIOS unset, s/a: Save, 1-4: Presets, q: Quit",
+            init_summary
+        )
+    };
     let mut last_refresh = Instant::now();
 
     loop {
         if last_refresh.elapsed() >= Duration::from_millis(1200) {
             snap = client.fetch_snapshot();
-            if !has_edits {
-                for c in &snap.cores {
-                    if c.core_id < staged_co.len() {
-                        staged_co[c.core_id] = c.live_co;
+            let disk_mtime_now = file_mtime_ms(config_path);
+            if disk_mtime_now > 0 {
+                last_saved_mtime = disk_mtime_now;
+            }
+            let co_dirty = !dirty_cores.is_empty() || all_co_dirty || co_reset_to_bios;
+            let waiting_on_daemon_poll = snap.from_daemon
+                && paths_match(&snap.config_path, config_path)
+                && last_saved_mtime > 0
+                && snap.config_mtime_ms != last_saved_mtime;
+            if !co_dirty && !tctl_dirty && !waiting_on_daemon_poll {
+                let seed_cfg = resolve_tui_seed_config(&snap, config_path);
+                let (new_co, new_all, new_tctl) = seed_staged_from_config(&seed_cfg, num_cores);
+                staged_co = new_co;
+                staged_all_co = new_all;
+                staged_tctl = new_tctl;
+            }
+            if snap.from_daemon {
+                if !paths_match(&snap.config_path, config_path) {
+                    status_msg = format!(
+                        "Warning: daemon watches {}, you are editing {}",
+                        snap.config_path.display(),
+                        config_path.display()
+                    );
+                } else {
+                    let (code, summary) = snap.apply_state_summary(last_saved_mtime);
+                    if code == "error" || status_msg.contains("waiting for daemon") {
+                        status_msg = summary;
                     }
                 }
-                staged_tctl = snap.config.tctl_max_c.unwrap_or(90);
+            } else if let Some(untrusted_err) = client.untrusted_listener_error() {
+                status_msg = untrusted_err;
             }
             last_refresh = Instant::now();
         }
 
-        // Render TUI frame
+        let co_dirty = !dirty_cores.is_empty() || all_co_dirty || co_reset_to_bios;
+        let has_edits = co_dirty || tctl_dirty;
         let tctl = snap
             .board
             .tctl_c
@@ -132,6 +203,9 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
             .filter(|&v| v > 0.1)
             .or_else(|| snap.board.vcore_mv.map(|m| m as f32 / 1000.0))
             .unwrap_or(0.0);
+        let tctl_label = staged_tctl
+            .map(|v| format!("{}°C", v))
+            .unwrap_or_else(|| "BIOS".to_string());
 
         print!("\x1b[2J\x1b[H");
         println!(
@@ -145,13 +219,17 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
             "\x1b[1;36m╠══════════════════════════════════════════════════════════════════════════════════════╣\x1b[0m"
         );
         println!(
-            "\x1b[1;36m║\x1b[0m Tctl: \x1b[1;33m{:>5.1}°C\x1b[0m (Max \x1b[33m{}°C\x1b[0m) │ Tccd1: \x1b[32m{:>5.1}°C\x1b[0m │ PPT: \x1b[1;36m{:>5.1} W\x1b[0m │ Vcore: \x1b[35m{:>5.3} V\x1b[0m │ {:<8} \x1b[1;36m║\x1b[0m",
+            "\x1b[1;36m║\x1b[0m Tctl: \x1b[1;33m{:>5.1}°C\x1b[0m (Max \x1b[33m{:>4}\x1b[0m) │ Tccd1: \x1b[32m{:>5.1}°C\x1b[0m │ PPT: \x1b[1;36m{:>5.1} W\x1b[0m │ Vcore: \x1b[35m{:>5.3} V\x1b[0m │ {:<8} \x1b[1;36m║\x1b[0m",
             tctl,
-            staged_tctl,
+            tctl_label,
             tccd1,
             ppt,
             vcore,
-            if has_edits { "\x1b[1;33mSTAGED\x1b[0m  " } else { "\x1b[1;32mSYNCED\x1b[0m  " }
+            if has_edits {
+                "\x1b[1;33mSTAGED\x1b[0m  "
+            } else {
+                "\x1b[1;32mSYNCED\x1b[0m  "
+            }
         );
         println!(
             "\x1b[1;36m╠══════════════════════════════════════════════════════════════════════════════════════╣\x1b[0m"
@@ -167,14 +245,27 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
             let idx = c.core_id;
             let sel = selected_row == idx;
             let prefix = if sel { "\x1b[1;36m▶\x1b[0m" } else { " " };
-            let st_val = staged_co.get(idx).copied().unwrap_or(c.live_co);
-            let co_col = if st_val != c.live_co {
+            let live_label = c
+                .live_co_opt
+                .map(|v| format!("{:>+4}", v))
+                .unwrap_or_else(|| " n/a".to_string());
+            let st_opt = staged_co.get(idx).copied().flatten();
+            let st_label = match st_opt {
+                Some(v) => format!("{:>+4}", v),
+                None => "BIOS".to_string(),
+            };
+            let core_is_dirty = dirty_cores.contains(&idx) || all_co_dirty || co_reset_to_bios;
+            let live_differs = crate::gui::state::NativeGuiState::core_live_differs_from_effective(
+                c.live_co_opt,
+                st_opt,
+            );
+            let co_col = if core_is_dirty || live_differs {
                 "\x1b[1;33m"
             } else {
                 "\x1b[1;32m"
             };
             println!(
-                "\x1b[1;36m║\x1b[0m {} Core {}  ({:<5})  {:>3} {:<22} {:>4}MHz  {:>4.1}°C  {:.3}V  {:>+4}  {}{:>+4}\x1b[0m     \x1b[1;36m║\x1b[0m",
+                "\x1b[1;36m║\x1b[0m {} Core {}  ({:<5})  {:>3} {:<22} {:>4}MHz  {:>4.1}°C  {:.3}V  {}  {}{}\x1b[0m     \x1b[1;36m║\x1b[0m",
                 prefix,
                 idx,
                 c.threads,
@@ -183,33 +274,44 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                 c.cur_freq_mhz,
                 c.temp_c,
                 c.voltage_v,
-                c.live_co,
+                live_label,
                 co_col,
-                st_val
+                st_label
             );
         }
 
         println!(
             "\x1b[1;36m╟──────────────────────────────────────────────────────────────────────────────────────╢\x1b[0m"
         );
-        let sel_all = if selected_row == row_all_core { "\x1b[1;36m▶\x1b[0m" } else { " " };
+        let sel_all = if selected_row == row_all_core {
+            "\x1b[1;36m▶\x1b[0m"
+        } else {
+            " "
+        };
+        let all_label = staged_all_co
+            .map(|v| format!("{:+}", v))
+            .unwrap_or_else(|| "per-core/BIOS".to_string());
         println!(
-            "\x1b[1;36m║\x1b[0m {} [All-Core Quick Adjust]                     Use Left/Right (-/+) to step all {} cores \x1b[1;36m║\x1b[0m",
-            sel_all, num_cores
+            "\x1b[1;36m║\x1b[0m {} [All-Core Quick Adjust: {:<13}]         Use Left/Right (-/+) or [u] BIOS unset   \x1b[1;36m║\x1b[0m",
+            sel_all, all_label
         );
-        let sel_tctl = if selected_row == row_tctl { "\x1b[1;36m▶\x1b[0m" } else { " " };
+        let sel_tctl = if selected_row == row_tctl {
+            "\x1b[1;36m▶\x1b[0m"
+        } else {
+            " "
+        };
         println!(
-            "\x1b[1;36m║\x1b[0m {} [TctlMax Thermal Limit]                     Target: \x1b[1;33m{} °C\x1b[0m (Safe range 45..95°C)      \x1b[1;36m║\x1b[0m",
-            sel_tctl, staged_tctl
+            "\x1b[1;36m║\x1b[0m {} [TctlMax Thermal Limit]                     Target: \x1b[1;33m{:>4}\x1b[0m (Safe range 45..95°C, [u] BIOS) \x1b[1;36m║\x1b[0m",
+            sel_tctl, tctl_label
         );
         println!(
             "\x1b[1;36m╠══════════════════════════════════════════════════════════════════════════════════════╣\x1b[0m"
         );
         println!(
-            "\x1b[1;36m║\x1b[0m Presets: [1] Daily -10/90°C  [2] CPPC Tiered  [3] Eco 88W/85°C  [4] Stock 0/95°C     \x1b[1;36m║\x1b[0m"
+            "\x1b[1;36m║\x1b[0m Presets: [1] Daily(90°C/-10) [2] CPPC(90°C) [3] Eco(88W/75A/150A/85°C/-10) [4] Stock \x1b[1;36m║\x1b[0m"
         );
         println!(
-            "\x1b[1;36m║\x1b[0m Actions: [a] Apply & Save    [l] Apply Live   [r] Reload SMU    [q] Quit TUI         \x1b[1;36m║\x1b[0m"
+            "\x1b[1;36m║\x1b[0m Actions: [s/a] Save Config   [u] Unset/BIOS   [r] Reload        [q] Quit TUI         \x1b[1;36m║\x1b[0m"
         );
         println!(
             "\x1b[1;36m╚══════════════════════════════════════════════════════════════════════════════════════╝\x1b[0m"
@@ -217,7 +319,6 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
         println!(" \x1b[36m{}\x1b[0m", status_msg);
         let _ = io::stdout().flush();
 
-        // Poll stdin for 150ms
         let mut pfd = PollFd {
             fd: 0,
             events: POLLIN,
@@ -236,75 +337,276 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                     selected_row = (selected_row + 1) % total_rows;
                 }
                 b"k" | [27, b'[', b'A'] => {
-                    selected_row = if selected_row == 0 { total_rows - 1 } else { selected_row - 1 };
+                    selected_row = if selected_row == 0 {
+                        total_rows - 1
+                    } else {
+                        selected_row - 1
+                    };
                 }
                 b"-" | b"h" | [27, b'[', b'D'] => {
                     if selected_row < num_cores {
-                        staged_co[selected_row] = (staged_co[selected_row] - 1).clamp(-50, 10);
+                        // Design Decision 9 (#14, #38) & Fix 8 (#9): editing one core only touches that core,
+                        // and preserves `co_reset_to_bios` if the user previously reset all CO to BIOS.
+                        let cur = staged_co[selected_row]
+                            .or_else(|| {
+                                snap.cores
+                                    .get(selected_row)
+                                    .and_then(|c| c.live_co_opt)
+                            })
+                            .unwrap_or(0);
+                        staged_co[selected_row] = Some((cur - 1).clamp(-50, 10));
+                        dirty_cores.insert(selected_row);
                     } else if selected_row == row_all_core {
-                        for v in &mut staged_co {
-                            *v = (*v - 1).clamp(-50, 10);
-                        }
+                        let base = staged_all_co
+                            .or_else(|| staged_co.iter().flatten().copied().next())
+                            .unwrap_or(0);
+                        let next = (base - 1).clamp(-50, 10);
+                        staged_all_co = Some(next);
+                        staged_co.fill(Some(next));
+                        all_co_dirty = true;
+                        dirty_cores.clear();
+                        co_reset_to_bios = false;
                     } else {
-                        staged_tctl = (staged_tctl.saturating_sub(1)).clamp(45, 95);
+                        let base = staged_tctl
+                            .or_else(|| {
+                                snap.pm_table
+                                    .as_ref()
+                                    .filter(|p| p.tctl_limit_c > 0.0)
+                                    .map(|p| (p.tctl_limit_c.round() as u32).clamp(45, 95))
+                            })
+                            .unwrap_or(45);
+                        staged_tctl = Some(base.saturating_sub(1).clamp(45, 95));
+                        tctl_dirty = true;
                     }
-                    has_edits = true;
                 }
                 b"+" | b"=" | [27, b'[', b'C'] => {
                     if selected_row < num_cores {
-                        staged_co[selected_row] = (staged_co[selected_row] + 1).clamp(-50, 10);
+                        let cur = staged_co[selected_row]
+                            .or_else(|| {
+                                snap.cores
+                                    .get(selected_row)
+                                    .and_then(|c| c.live_co_opt)
+                            })
+                            .unwrap_or(0);
+                        staged_co[selected_row] = Some((cur + 1).clamp(-50, 10));
+                        dirty_cores.insert(selected_row);
                     } else if selected_row == row_all_core {
-                        for v in &mut staged_co {
-                            *v = (*v + 1).clamp(-50, 10);
+                        let base = staged_all_co
+                            .or_else(|| staged_co.iter().flatten().copied().next())
+                            .unwrap_or(0);
+                        let next = (base + 1).clamp(-50, 10);
+                        staged_all_co = Some(next);
+                        staged_co.fill(Some(next));
+                        all_co_dirty = true;
+                        dirty_cores.clear();
+                        co_reset_to_bios = false;
+                    } else {
+                        let base = staged_tctl
+                            .or_else(|| {
+                                snap.pm_table
+                                    .as_ref()
+                                    .filter(|p| p.tctl_limit_c > 0.0)
+                                    .map(|p| (p.tctl_limit_c.round() as u32).clamp(45, 95))
+                            })
+                            .unwrap_or(45);
+                        staged_tctl = Some((base + 1).clamp(45, 95));
+                        tctl_dirty = true;
+                    }
+                }
+                b"u" | b"U" | b"b" | b"B" => {
+                    if selected_row == row_tctl {
+                        staged_tctl = None;
+                        tctl_dirty = true;
+                        status_msg = if snap.boot_baseline_limits_available {
+                            "Staged TctlMax reset to BIOS default (unset)".to_string()
+                        } else {
+                            "Staged TctlMax unset (stops managing; current value stays active until reboot)"
+                                .to_string()
+                        };
+                    } else if selected_row < num_cores {
+                        staged_co[selected_row] = None;
+                        dirty_cores.insert(selected_row);
+                        if staged_all_co.is_some()
+                            || (!co_reset_to_bios && snap.config.all_core_offset.is_some())
+                        {
+                            status_msg = if snap.boot_baseline_co_available {
+                                format!(
+                                    "Staged Core {} reset to BIOS default (excluded from all-core CO; saving converts remaining cores to per-core CO)",
+                                    selected_row
+                                )
+                            } else {
+                                format!(
+                                    "Staged Core {} unset — stops managing; current value stays active until reboot (excluded from all-core CO; saving converts remaining cores to per-core CO)",
+                                    selected_row
+                                )
+                            };
+                        } else if snap.boot_baseline_co_available {
+                            status_msg = format!(
+                                "Staged Core {} Curve Optimizer reset to BIOS default (unset)",
+                                selected_row
+                            );
+                        } else {
+                            status_msg = format!(
+                                "Staged Core {} Curve Optimizer unset (stops managing; current value stays active until reboot)",
+                                selected_row
+                            );
                         }
                     } else {
-                        staged_tctl = (staged_tctl + 1).clamp(45, 95);
+                        staged_co.fill(None);
+                        staged_all_co = None;
+                        dirty_cores.clear();
+                        all_co_dirty = false;
+                        co_reset_to_bios = true;
+                        status_msg = if snap.boot_baseline_co_available {
+                            "Staged all Curve Optimizer offsets reset to BIOS default (unset)"
+                                .to_string()
+                        } else {
+                            "Staged all Curve Optimizer offsets unset (stops managing; current value stays active until reboot)"
+                                .to_string()
+                        };
                     }
-                    has_edits = true;
                 }
                 b"r" | b"R" => {
-                    has_edits = false;
+                    dirty_cores.clear();
+                    all_co_dirty = false;
+                    co_reset_to_bios = false;
+                    tctl_dirty = false;
+                    pending_force_reset = false;
                     snap = client.fetch_snapshot();
-                    for c in &snap.cores {
-                        if c.core_id < staged_co.len() {
-                            staged_co[c.core_id] = c.live_co;
-                        }
-                    }
-                    staged_tctl = snap.config.tctl_max_c.unwrap_or(90);
-                    status_msg = "Reloaded live SMU state".to_string();
+                    let seed_cfg = resolve_tui_seed_config(&snap, config_path);
+                    let (new_co, new_all, new_tctl) = seed_staged_from_config(&seed_cfg, num_cores);
+                    staged_co = new_co;
+                    staged_all_co = new_all;
+                    staged_tctl = new_tctl;
+                    status_msg = "Reloaded configuration and discarded staged edits".to_string();
                 }
-                b"l" | b"L" | b"a" | b"A" => {
-                    let save = matches!(&buf[..n], b"a" | b"A");
-                    let list = staged_co
-                        .iter()
-                        .map(|v| v.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let r1 = client.post_action(
-                        "/api/co/cores",
-                        &format!("{{\"offsets\":[{}],\"save\":{}}}", list, save),
-                    );
-                    let r2 = client.post_action(
-                        "/api/limits",
-                        &format!("{{\"tctl_max_c\":{},\"save\":{}}}", staged_tctl, save),
-                    );
-                    match r1.and(r2) {
-                        Ok(new_snap) => {
-                            snap = new_snap;
-                            for c in &snap.cores {
-                                if c.core_id < staged_co.len() {
-                                    staged_co[c.core_id] = c.live_co;
+                b"s" | b"S" | b"a" | b"A" => {
+                    let offsets_to_save = staged_co.clone();
+                    let dirty_cores_snap = dirty_cores.clone();
+                    let save_all_co = if all_co_dirty { staged_all_co } else { None };
+                    let save_reset_co = co_reset_to_bios;
+                    let save_tctl = tctl_dirty;
+                    let tctl_to_save = staged_tctl;
+                    match CpuAdjustConfig::update_file_detailed(config_path, |cfg| {
+                        cfg.apply_staged_co_edits(
+                            save_reset_co,
+                            save_all_co,
+                            &dirty_cores_snap,
+                            &offsets_to_save,
+                        );
+                        if save_tctl {
+                            cfg.tctl_max_c = tctl_to_save;
+                        }
+                        validate_config_topology(cfg, &smu.cpu_dir)?;
+                        Ok(())
+                    }) {
+                        Ok(saved_cfg) => {
+                            last_saved_mtime = file_mtime_ms(config_path);
+                            dirty_cores.clear();
+                            all_co_dirty = false;
+                            co_reset_to_bios = false;
+                            tctl_dirty = false;
+                            pending_force_reset = false;
+                            let (new_co, new_all, new_tctl) =
+                                seed_staged_from_config(&saved_cfg, num_cores);
+                            staged_co = new_co;
+                            staged_all_co = new_all;
+                            staged_tctl = new_tctl;
+                            snap = client.fetch_snapshot();
+                            if is_effective_root() {
+                                match smu.acquire_direct_apply_lock() {
+                                    DirectApplyLockOutcome::Acquired(direct_lock) => {
+                                        let res = apply_config(smu, &saved_cfg);
+                                        drop(direct_lock);
+                                        client.record_direct_apply(&res);
+                                        snap = client.fetch_snapshot();
+                                        status_msg = if res.is_ok() {
+                                            if res.warnings.is_empty() {
+                                                format!(
+                                                    "Saved to {} and applied directly as root",
+                                                    config_path.display()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Saved to {} and applied directly as root ({})",
+                                                    config_path.display(),
+                                                    res.warnings.join("; ")
+                                                )
+                                            }
+                                        } else {
+                                            format!("Saved config; apply errors: {}", res.summary())
+                                        };
+                                    }
+                                    DirectApplyLockOutcome::BusyDirectApply(reason) => {
+                                        status_msg = format!(
+                                            "Saved to {} ({})",
+                                            config_path.display(),
+                                            reason
+                                        );
+                                    }
+                                    DirectApplyLockOutcome::DaemonRunning
+                                    | DirectApplyLockOutcome::Unprivileged => {
+                                        if snap.from_daemon
+                                            && !paths_match(&snap.config_path, config_path)
+                                        {
+                                            status_msg = format!(
+                                                "Warning: daemon watches {}, you are editing {}",
+                                                snap.config_path.display(),
+                                                config_path.display()
+                                            );
+                                        } else {
+                                            status_msg = format!(
+                                                "Saved to {} — waiting for daemon to apply...",
+                                                config_path.display()
+                                            );
+                                        }
+                                    }
                                 }
-                            }
-                            staged_tctl = snap.config.tctl_max_c.unwrap_or(staged_tctl);
-                            has_edits = false;
-                            status_msg = if save {
-                                "Applied to SMU & saved to config.toml".to_string()
+                            } else if snap.from_daemon {
+                                if !paths_match(&snap.config_path, config_path) {
+                                    status_msg = format!(
+                                        "Warning: daemon watches {}, you are editing {}",
+                                        snap.config_path.display(),
+                                        config_path.display()
+                                    );
+                                } else {
+                                    status_msg = format!(
+                                        "Saved to {} — waiting for daemon to apply...",
+                                        config_path.display()
+                                    );
+                                }
                             } else {
-                                "Applied live to SMU registers (not saved to config.toml)".to_string()
+                                status_msg = format!(
+                                    "Daemon not running — changes saved to {} and will apply when the service starts",
+                                    config_path.display()
+                                );
+                            }
+                        }
+                        Err(ConfigUpdateError::DamagedExistingConfig(e)) => {
+                            pending_force_reset = true;
+                            status_msg = format!(
+                                "Config file is damaged ({}). Press '4' (Stock/BIOS) to confirm replacing it.",
+                                e
+                            );
+                        }
+                        Err(ConfigUpdateError::Other(e)) => {
+                            status_msg = if e.contains("Permission denied")
+                                || e.contains("os error 13")
+                                || e.contains("cpu-adjust")
+                                || e.contains("Log out and back in")
+                            {
+                                if e.contains("Permission denied writing")
+                                    || e.contains("You're in the 'cpu-adjust' group")
+                                    || e.contains("Log out and back in")
+                                {
+                                    e
+                                } else {
+                                    config_permission_hint(config_path)
+                                }
+                            } else {
+                                format!("Error saving config: {}", e)
                             };
                         }
-                        Err(e) => status_msg = format!("Error: {}", e),
                     }
                 }
                 b"1" | b"2" | b"3" | b"4" => {
@@ -314,22 +616,172 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                         b'3' => "eco_88w",
                         _ => "stock",
                     };
-                    match client.post_action(
-                        "/api/preset",
-                        &format!("{{\"preset\":\"{}\",\"save\":true}}", preset),
-                    ) {
-                        Ok(new_snap) => {
-                            snap = new_snap;
-                            for c in &snap.cores {
-                                if c.core_id < staged_co.len() {
-                                    staged_co[c.core_id] = c.live_co;
+                    if preset == "stock" && pending_force_reset {
+                        match CpuAdjustConfig::overwrite_file_forced(config_path, |_| Ok(())) {
+                            Ok(default_cfg) => {
+                                last_saved_mtime = file_mtime_ms(config_path);
+                                let (new_co, new_all, new_tctl) =
+                                    seed_staged_from_config(&default_cfg, num_cores);
+                                staged_co = new_co;
+                                staged_all_co = new_all;
+                                staged_tctl = new_tctl;
+                                dirty_cores.clear();
+                                all_co_dirty = false;
+                                co_reset_to_bios = false;
+                                tctl_dirty = false;
+                                pending_force_reset = false;
+                                snap = client.fetch_snapshot();
+                                status_msg = format!(
+                                    "Replaced damaged config at {} with stock defaults",
+                                    config_path.display()
+                                );
+                            }
+                            Err(e) => {
+                                status_msg = if e.contains("Permission denied")
+                                    || e.contains("os error 13")
+                                    || e.contains("cpu-adjust")
+                                    || e.contains("Log out and back in")
+                                {
+                                    if e.contains("Permission denied writing")
+                                        || e.contains("You're in the 'cpu-adjust' group")
+                                        || e.contains("Log out and back in")
+                                    {
+                                        e
+                                    } else {
+                                        config_permission_hint(config_path)
+                                    }
+                                } else {
+                                    format!("Failed to replace damaged config: {}", e)
+                                };
+                            }
+                        }
+                    } else {
+                        let mut preset_desc = "";
+                        match CpuAdjustConfig::update_file_detailed(config_path, |cfg| {
+                            preset_desc = cfg.apply_preset_from_sysfs(preset, &smu.cpu_dir)?;
+                            validate_config_topology(cfg, &smu.cpu_dir)?;
+                            Ok(())
+                        }) {
+                            Ok(saved_cfg) => {
+                                last_saved_mtime = file_mtime_ms(config_path);
+                                let (new_co, new_all, new_tctl) =
+                                    seed_staged_from_config(&saved_cfg, num_cores);
+                                staged_co = new_co;
+                                staged_all_co = new_all;
+                                staged_tctl = new_tctl;
+                                dirty_cores.clear();
+                                all_co_dirty = false;
+                                co_reset_to_bios = false;
+                                tctl_dirty = false;
+                                pending_force_reset = false;
+                                snap = client.fetch_snapshot();
+                                if preset == "stock"
+                                    && (!snap.boot_baseline_co_available
+                                        || !snap.boot_baseline_limits_available)
+                                {
+                                    preset_desc =
+                                        "stops managing; current value stays active until reboot";
+                                }
+                                if is_effective_root() {
+                                    match smu.acquire_direct_apply_lock() {
+                                        DirectApplyLockOutcome::Acquired(direct_lock) => {
+                                            let res = apply_config(smu, &saved_cfg);
+                                            drop(direct_lock);
+                                            client.record_direct_apply(&res);
+                                            snap = client.fetch_snapshot();
+                                            status_msg = if res.is_ok() {
+                                                if res.warnings.is_empty() {
+                                                    format!(
+                                                        "Applied preset '{}': {}",
+                                                        preset, preset_desc
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Applied preset '{}': {}",
+                                                        preset,
+                                                        res.warnings.join("; ")
+                                                    )
+                                                }
+                                            } else {
+                                                format!(
+                                                    "Saved preset '{}'; apply errors: {}",
+                                                    preset,
+                                                    res.summary()
+                                                )
+                                            };
+                                        }
+                                        DirectApplyLockOutcome::BusyDirectApply(reason) => {
+                                            status_msg = format!(
+                                                "Saved preset '{}' ({}) — {}",
+                                                preset, preset_desc, reason
+                                            );
+                                        }
+                                        DirectApplyLockOutcome::DaemonRunning
+                                        | DirectApplyLockOutcome::Unprivileged => {
+                                            if snap.from_daemon
+                                                && !paths_match(&snap.config_path, config_path)
+                                            {
+                                                status_msg = format!(
+                                                    "Warning: daemon watches {}, you are editing {}",
+                                                    snap.config_path.display(),
+                                                    config_path.display()
+                                                );
+                                            } else {
+                                                status_msg = format!(
+                                                    "Saved preset '{}' ({}) — waiting for daemon to apply...",
+                                                    preset, preset_desc
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else if snap.from_daemon {
+                                    if !paths_match(&snap.config_path, config_path) {
+                                        status_msg = format!(
+                                            "Warning: daemon watches {}, you are editing {}",
+                                            snap.config_path.display(),
+                                            config_path.display()
+                                        );
+                                    } else {
+                                        status_msg = format!(
+                                            "Saved preset '{}' ({}) — waiting for daemon to apply...",
+                                            preset, preset_desc
+                                        );
+                                    }
+                                } else {
+                                    status_msg = format!(
+                                        "Daemon not running — preset '{}' ({}) saved to {}",
+                                        preset,
+                                        preset_desc,
+                                        config_path.display()
+                                    );
                                 }
                             }
-                            staged_tctl = snap.config.tctl_max_c.unwrap_or(90);
-                            has_edits = false;
-                            status_msg = format!("Activated preset '{}' & saved to config.toml", preset);
+                            Err(ConfigUpdateError::DamagedExistingConfig(e)) => {
+                                pending_force_reset = true;
+                                status_msg = format!(
+                                    "Config file is damaged ({}). Press '4' (Stock/BIOS) to confirm replacing it.",
+                                    e
+                                );
+                            }
+                            Err(ConfigUpdateError::Other(e)) => {
+                                status_msg = if e.contains("Permission denied")
+                                    || e.contains("os error 13")
+                                    || e.contains("cpu-adjust")
+                                    || e.contains("Log out and back in")
+                                {
+                                    if e.contains("Permission denied writing")
+                                        || e.contains("You're in the 'cpu-adjust' group")
+                                        || e.contains("Log out and back in")
+                                    {
+                                        e
+                                    } else {
+                                        config_permission_hint(config_path)
+                                    }
+                                } else {
+                                    format!("Preset error: {}", e)
+                                };
+                            }
                         }
-                        Err(e) => status_msg = format!("Preset error: {}", e),
                     }
                 }
                 _ => {}

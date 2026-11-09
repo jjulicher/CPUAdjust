@@ -1,6 +1,6 @@
 # <img src="assets/cpu-adjust.png" width="36" height="36" align="top" alt="CPUAdjust Icon" /> CPUAdjust (`cpu-adjust`)
 
-**AMD Ryzen 7000 (*Raphael* / Zen 4) SMU Curve Optimizer, PBO Power & Thermal Limit Daemon, CLI, Native X11 Vector GUI, CoolerControl-Style Web UI, and Interactive TUI.**
+**AMD Ryzen 7000 (*Raphael* / Zen 4) SMU Curve Optimizer, PBO Power & Thermal Limit Daemon, CLI, Native X11 Vector GUI, and Interactive TUI.**
 
 [![License: GPL v2](https://img.shields.io/badge/License-GPL_v2-blue.svg)](LICENSE)
 
@@ -32,11 +32,11 @@
 
 `cpu-adjust` interfaces with `/sys/kernel/ryzen_smu_drv/`, `/sys/devices/system/cpu/amd_pstate/`, `/sys/devices/system/cpu/cpufreq/policy*/`, `/sys/class/drm/card*/device/`, and `/sys/class/hwmon/` (`k10temp`, `nct6799`, `amdgpu`, `spd5118`, `nvme`):
 
-1. **Dynamic CPU Topology & Core Count Detection**: Automatically detects physical core count, SMT sibling thread mapping, and CPPC Preferred Core (`highest_perf`) silicon rankings at startup (`detect_num_cores()`).
+1. **Dynamic CPU Topology & Core Count Detection**: Automatically detects physical core count, SMT sibling thread mapping, and CPPC Preferred Core (`highest_perf`) silicon rankings (`detect_num_cores()`). Non-uniform per-core Curve Optimizer offsets verify that all 8 physical cores per active CCD are enabled before writing to `RSMU`/`MP1`, refusing per-core writes with a clear error on 6-core-per-CCD SKUs while still allowing uniform all-core offsets.
 2. **Per-Core & All-Core PBO Curve Optimizer**: Real-time read/write access to per-core DLDO PSM voltage margins (`RSMU 0x06` / `MP1 0x35` / readback `RSMU 0xD5`) without rebooting into UEFI/BIOS.
-3. **Thermal & Package Power Limits**: Live control over `TctlMax` (`RSMU 0x59` / `MP1 0x3F`), `PPT` (`RSMU 0x56` / `MP1 0x3C`), `TDC_VDD` (`RSMU 0x57` / `MP1 0x3D`), and `EDC_VDD` (`RSMU 0x58` / `MP1 0x3E`).
+3. **Thermal & Package Power Limits**: Live control over `TctlMax` (`RSMU 0x59` / `MP1 0x3F`), `PPT` (`RSMU 0x56` / `MP1 0x3E`), `TDC_VDD` (`RSMU 0x57` / `MP1 0x3C`), and `EDC_VDD` (`RSMU 0x58` / `MP1 0x3D`). Any limit left unset (`None`) leaves the BIOS firmware value untouched.
 4. **Dedicated Hardware Sub-Panels with Active/Inactive Detection & Setup Guides**:
-   - **1. System Dashboard**: Rolling 1.5s telemetry chart (`Tctl`, `Tccd1`, `PPT`, Peak Core Clock) + per-core Curve Optimizer sliders and all-core quick controls.
+   - **1. System Dashboard**: Rolling telemetry chart (`Tctl`, `Tccd1`, `PPT`, Peak Core Clock) + per-core Curve Optimizer sliders and all-core quick controls.
    - **2. Limits & Presets**: Interactive `TctlMax`, `PPT`, `TDC`, and `EDC` sliders with BIOS-default toggles and one-click presets (`daily`, `cppc_tiered`, `eco_88w`, `stock`).
    - **3. AMD P-State & CPPC**: Energy Performance Preference (`performance`, `balance_performance`, `balance_power`, `power`), CPUFreq governor (`powersave`, `performance`), live min/max frequency caps (`scaling_min_freq`, `scaling_max_freq`), Core Performance Boost (`boost`), and Dynamic EPP (`dynamic_epp`).
    - **4. SMU Advanced & SoC**: Integrated RDNA2 iGPU Curve Optimizer (`RSMU 0x08` / `0xD6`), SoC rail current limits (`TDC_SOC 0x6B`, `EDC_SOC 0x6C`), PBO FIT Scalar (`RSMU 0x5E` / `0x6D`, `1x–10x`), PROCHOT deassertion ramp time (`RSMU 0x5A`), and coupled DDR5 (`FCLK : UCLK : MCLK`) fabric telemetry.
@@ -45,61 +45,98 @@
 
 ---
 
-## Architecture (SOLID Modular Design)
+## Architecture & Security Model
 
-The codebase is organized into focused modules adhering to Single Responsibility, Open/Closed, Interface Segregation, and Dependency Inversion principles:
+### Native-GUI-Writes-Config Architecture
+`cpu-adjust` separates unprivileged configuration editing from privileged hardware writes:
+
+1. **Unprivileged Writers (Native GUI, TUI, CLI)**:
+   - Run as your normal desktop user.
+   - Open the existing `/etc/cpu-adjust/config.toml` in-place with `O_RDWR | O_NOFOLLOW | O_NONBLOCK`, verify via `fstat(2)` that it is a regular file, acquire an exclusive `flock(2)` lock across the entire read-modify-validate-serialize-overwrite-truncate-`fsync` cycle, and never create or rename files in `/etc/cpu-adjust`.
+   - Never send write or apply commands over HTTP, and never trust the HTTP status endpoint for `config_path` or listener authenticity without verifying that the server side of the connected `ESTABLISHED` socket is owned by `uid 0` in `/proc/net/tcp{,6}`.
+2. **Privileged Root Daemon (`cpu-adjust.service`)**:
+   - Runs as `root` under `systemd` hardening (`ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ReadOnlyPaths=-/etc/cpu-adjust`, `RuntimeDirectory=cpu-adjust`, `RuntimeDirectoryMode=0700`, `MemoryMax=128M`, `TasksMax=64`, `IPAddressDeny=any`, `IPAddressAllow=localhost`) and holds an exclusive liveness lock at `/run/cpu-adjust/daemon.lock` (`0600`).
+   - Opens `/etc/cpu-adjust/config.toml` read-only with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifies `S_ISREG`, a 64 KiB size cap, and pre/post-read `fstat` consistency (`ino`, `size`, `mtime`, `ctime`), and applies settings best-effort through a verified Raphael SMU handle (`VerifiedSmu`) on a single apply worker thread. The daemon never writes the config file.
+   - Exposes a **read-only loopback HTTP status endpoint** (`GET /api/status` and `GET /api/status.kv` on `127.0.0.1:11988`) that serves cached telemetry and the daemon's sanitized config-apply status/errors. Non-loopback bind addresses (`127.0.0.1` / `::1` only), non-loopback peers, untrusted `Host`/`Origin` headers, and non-`GET` methods are rejected.
+
+### `/etc/cpu-adjust` Permissions & Security Model
+`scripts/install.sh` creates `/etc/cpu-adjust` owned by `root:root` with mode `0755` (`rwxr-xr-x`) and `/etc/cpu-adjust/config.toml` as a regular file owned by `root:cpu-adjust` with mode `0660` (`rw-rw----`).
+- **Why**: Keeping `/etc/cpu-adjust` owned by `root:root 0755` prevents `cpu-adjust` group members from creating, renaming, replacing, or planting symlinks or FIFOs inside `/etc/cpu-adjust`. Mode `0660` prevents non-members from opening or holding `flock` locks on `config.toml`. Group members can only modify the contents of the existing regular file `/etc/cpu-adjust/config.toml` under an `O_NOFOLLOW` + `fstat(S_ISREG)` + `flock(LOCK_EX)` guard.
+- **Trade-Off**: Any local process running under a user account that belongs to the `cpu-adjust` group can edit the values inside `/etc/cpu-adjust/config.toml`, which the root daemon will automatically apply to hardware (bounded by `CpuAdjustConfig::validate()` range and topology checks and `VerifiedSmu` hardware family/codename checks). Only add trusted administrative users to the `cpu-adjust` group.
 
 ```text
 ├── src/
 │   ├── main.rs                    # CLI entrypoint, subcommand router, and background monitoring daemon
-│   ├── config.rs                  # Atomic TOML configuration parser, serializer, and preset definitions
-│   ├── smu/                       # Hardware abstraction layer & HardwareSubsystem trait implementations
-│   │   ├── mod.rs                 # HardwareSubsystem trait, RyzenSmu mailbox client (RSMU, MP1 & SMN), flock sync
-│   │   ├── topology.rs            # Dynamic startup CPU core topology & CPPC preferred-core rankings
+│   ├── config.rs                  # Validated, atomic TOML configuration parser, serializer, and presets
+│   ├── smu/                       # Hardware abstraction layer & VerifiedSmu safety wrapper
+│   │   ├── mod.rs                 # VerifiedSmu, RyzenSmu mailbox client (RSMU, MP1 & SMN), apply_config
+│   │   ├── topology.rs            # CPU core topology, CCD physical-core validation & CPPC rankings
 │   │   ├── board_sensors.rs       # Motherboard hwmon sensor scanner (k10temp, NCT6798D, NVMe, DDR5 SPD5118)
 │   │   ├── pm_table.rs            # Raphael PM Table (0x00540104) decoder & SmuAdvancedTelemetry
 │   │   ├── pstate.rs              # AMD P-State & CPPC sysfs reader/controller (AmdPstateTelemetry)
 │   │   └── igpu.rs                # AMD Raphael RDNA2 iGPU DPM sysfs reader/controller (IgpuTelemetry)
-│   ├── server/                    # Embedded HTTP daemon & wire protocol serialization
-│   │   ├── mod.rs                 # DaemonSharedState, BackendClient, HTTP listener, and REST API routes
-│   │   └── protocol.rs            # JSON & key-value wire format serializers/parsers
+│   ├── server/                    # Read-only loopback status server & wire protocol serialization
+│   │   ├── mod.rs                 # DaemonSharedState, BackendClient, loopback/Host/Origin guard & GET routes
+│   │   └── protocol.rs            # JSON & key-value status wire format serializers/parsers
 │   ├── gui/                       # Native X11 + Cairo vector desktop GUI
-│   │   ├── mod.rs                 # X11 window lifecycle, HiDPI auto-scaling, event loop & layout test suite
+│   │   ├── mod.rs                 # X11 window lifecycle, background status poller & layout test suite
 │   │   ├── canvas.rs              # 2D ARGB framebuffer primitives & Cairo anti-aliased text rendering
 │   │   ├── state.rs               # ActiveTab, UiAction, ClickRegion & NativeGuiState state machine
 │   │   └── panels/                # GuiSubPanel trait & dedicated sub-panel view renderers
 │   │       ├── mod.rs             # GuiSubPanel trait, sidebar/header/KPI chrome, & active tab dispatcher
-│   │       ├── dashboard.rs       # System Dashboard (live telemetry chart & dynamic per-core Curve Optimizer)
+│   │       ├── dashboard.rs       # System Dashboard (live telemetry chart & per-core Curve Optimizer)
 │   │       ├── limits.rs          # Thermal Limit (TctlMax), PBO Power Limits (PPT/TDC/EDC), & Presets
 │   │       ├── pstate.rs          # AMD P-State & CPPC (EPP, Governor, Frequency Caps, Boost, Prefcore)
 │   │       ├── smu_advanced.rs    # SMU Advanced Controls (iGPU CO, PBO Scalar, SoC TDC/EDC, PROCHOT, DDR5)
 │   │       ├── igpu.rs            # Raphael RDNA2 iGPU DPM Performance Levels & VRAM/GTT Telemetry
 │   │       └── instructions.rs    # HardwareSubsystem enablement & setup guide page when inactive
-│   ├── web_ui.rs                  # Embedded CoolerControl-style dark Web UI (http://127.0.0.1:11988/)
 │   └── tui.rs                     # Interactive keyboard-driven terminal UI dashboard
-├── driver/ryzen_smu/              # Vendored ryzen_smu v0.1.7 Linux kernel module
-├── assets/                        # Application icons & GUI screenshots
-├── systemd/                       # Systemd service unit (cpu-adjust.service) & desktop launcher
-├── config.toml                    # Persistent hardware configuration applied at boot
+├── driver/ryzen_smu/              # Vendored ryzen_smu v0.1.7 Linux kernel module (install via DKMS)
+├── scripts/install.sh             # Release installer (binary, root:root 0755 /etc/cpu-adjust, root:cpu-adjust 0660 config.toml, systemd unit)
+├── config.example.toml            # Default no-op configuration template installed to /etc/cpu-adjust/config.toml
+├── assets/                        # Application icons & native GUI screenshots
+├── systemd/                       # Hardened systemd service unit (cpu-adjust.service) & desktop launcher
 └── LICENSE                        # GNU General Public License v2.0 (GPL-2.0-only)
 ```
 
 ---
 
-## Front-End & GUI Usage
+## Installation
 
 ```bash
-# 1. Launch the Native Rust X11 Desktop GUI (connects to daemon on 127.0.0.1:11988; no sudo required)
+# 1. Install the ryzen_smu kernel module via DKMS and load it:
+sudo cp -r driver/ryzen_smu /usr/src/ryzen_smu-0.1.7
+sudo dkms add -m ryzen_smu -v 0.1.7
+sudo dkms build -m ryzen_smu -v 0.1.7 && sudo dkms install -m ryzen_smu -v 0.1.7
+sudo modprobe ryzen_smu
+
+# 2. Build and install cpu-adjust, /etc/cpu-adjust/config.toml, and cpu-adjust.service:
+sudo ./scripts/install.sh
+
+# 3. Add your user to the 'cpu-adjust' group so GUI/TUI/CLI can edit /etc/cpu-adjust/config.toml
+#    (log out and back in, or run 'newgrp cpu-adjust', for group membership to take effect):
+sudo usermod -aG cpu-adjust "$USER"
+newgrp cpu-adjust
+
+# 4. Verify the service status (scripts/install.sh automatically enables and restarts cpu-adjust.service):
+sudo systemctl status cpu-adjust.service
+```
+
+### Upgrading & Legacy Config Migration
+When upgrading from an earlier installation, `sudo ./scripts/install.sh` inspects any previously installed `cpu-adjust.service` unit file for a legacy `--config <path>` argument. If that path is a regular non-symlink file and `/etc/cpu-adjust/config.toml` does not yet exist, `install.sh` migrates it (`root:cpu-adjust 0660`) and prints the migrated settings. Fresh installs copy `config.example.toml` (never the repository's working `config.toml`).
+
+---
+
+## GUI & TUI Usage
+
+```bash
+# 1. Launch the Native Rust X11 Desktop GUI (edits /etc/cpu-adjust/config.toml; polls daemon on 127.0.0.1:11988)
 #    Automatically detects Xft.dpi and 4K/6K HiDPI screen geometry; use A-/100%/A+ or +/-/0 keys to zoom live.
 cpu-adjust gui
-# or with an explicit display scale factor (e.g. 2.0x):
+# or with an explicit display scale factor (0.75..4.0, e.g. 2.0x):
 cpu-adjust gui --scale 2.0
 
-# 2. Launch the CoolerControl-style Web Dashboard in a standalone chromeless desktop window
-cpu-adjust gui --web
-# or open http://127.0.0.1:11988 in any browser
-
-# 3. Launch the Interactive Terminal UI (for terminal / SSH sessions)
+# 2. Launch the Interactive Terminal UI (for terminal / SSH sessions)
 cpu-adjust tui
 ```
 
@@ -108,27 +145,29 @@ cpu-adjust tui
 ## CLI Usage
 
 ```bash
-# View live SMU Curve Optimizer offsets, PM Table power/voltages, CPPC rankings, P-State, and iGPU status
+# View live SMU Curve Optimizer offsets, PM Table power/voltages, CPPC rankings, P-State, and daemon apply status
 cpu-adjust status
 
-# Activate a hardware preset and save to config.toml:
-#   daily       -> 90°C TctlMax, -10 all-core CO
-#   cppc_tiered -> 90°C TctlMax, Gold #1 cores -10, Silver #3 core -12, remaining cores -15
-#   eco_88w     -> 85°C TctlMax, 88W PPT / 75A TDC / 150A EDC, -10 all-core CO
-#   stock       -> 95°C TctlMax, 142W PPT / 110A TDC / 170A EDC, 0 all-core CO
+# Save a hardware preset to /etc/cpu-adjust/config.toml (daemon applies automatically):
+#   daily       -> 90°C TctlMax, BIOS PPT/TDC/EDC (unset), -10 all-core CO
+#   cppc_tiered -> 90°C TctlMax, BIOS PPT/TDC/EDC (unset), Gold cores -10, Silver cores -12, remaining -15
+#   eco_88w     -> 88W PPT / 75A TDC / 150A EDC / 85°C TctlMax, -10 all-core CO
+#   stock       -> Clears all managed SMU limits, CO offsets, P-State, and iGPU settings (None / empty;
+#                  live sysfs/SMU values persist until reboot; pass --force to replace a damaged config)
 cpu-adjust preset cppc_tiered
 cpu-adjust preset daily
+cpu-adjust preset stock --force
 
-# Set all cores to -10 and update config.toml
+# Set all cores to -10 in config.toml
 cpu-adjust set-all -10
 
-# Set a single physical core's CO offset (e.g. Core 1 to -15) and save
+# Set a single physical core's CO offset (e.g. Core 1 to -15) in config.toml
 cpu-adjust set-core 1 -15
 
-# Set all physical cores individually and save
+# Set all physical cores individually in config.toml
 cpu-adjust set-cores -17,-23,-23,-23,-12,-23,-12,-23
 
-# Set thermal limit (TctlMax) to 90°C and save
+# Set thermal limit (TctlMax) to 90°C in config.toml
 cpu-adjust set-temp 90
 
 # Configure AMD P-State Energy Performance Preference (EPP)
@@ -151,7 +190,7 @@ cpu-adjust set-scalar 1
 # Build optimized release binary
 cargo build --release
 
-# Run unit & multi-resolution GUI layout verification tests
+# Run unit & multi-resolution GUI layout verification tests (uses isolated fake sysfs in temp dirs)
 cargo test
 
 # Manage background systemd service
@@ -167,4 +206,3 @@ This project is licensed under the **GNU General Public License v2.0 only (`GPL-
 
 - **Included Kernel Module (`driver/ryzen_smu/`)**: Based on [`ryzen_smu`](https://github.com/leogx9r/ryzen_smu) / [`amkillam/ryzen_smu`](https://github.com/amkillam/ryzen_smu), Copyright (C) 2020 Leonardo Gates (`leogx9r`) and contributors, licensed under the **GNU General Public License v2.0 (`GPL-2.0-only`)** (see [`driver/ryzen_smu/LICENSE`](driver/ryzen_smu/LICENSE)).
 - **Optional Userspace Reference Library (`driver/ryzen_smu/lib/`)**: Copyright (C) 2020 Leonardo Gates (`leogx9r`), licensed under the **GNU Lesser General Public License v3.0 or later (`LGPL-3.0-or-later` / `GPL-3.0-or-later`)** (see [`driver/ryzen_smu/lib/LICENSE`](driver/ryzen_smu/lib/LICENSE)). Note: `cpu-adjust` does not link against `driver/ryzen_smu/lib/`; it communicates directly with `/sys/kernel/ryzen_smu_drv/` from pure Rust.
-

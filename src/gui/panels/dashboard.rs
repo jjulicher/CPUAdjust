@@ -3,7 +3,6 @@ use crate::gui::canvas::{
     COL_EMERALD, COL_GOLD, COL_PURPLE, COL_ROSE, COL_SILVER, COL_TEXT_MAIN, COL_TEXT_MUTED,
 };
 use crate::gui::state::{NativeGuiState, UiAction};
-use crate::smu::detect_num_cores;
 
 use super::GuiSubPanel;
 
@@ -22,8 +21,10 @@ impl GuiSubPanel for DashboardPanel {
         fs: f32,
     ) {
         let sc = |v: i32| -> i32 { ((v as f32) * s).round() as i32 };
-        let chart_h = ((h * 30) / 100).clamp(sc(155), sc(260));
-        let cores_h = (h - chart_h - sc(12)).max(sc(280));
+        let min_ch = sc(155);
+        let max_ch = sc(260).max(min_ch);
+        let chart_h = ((h * 30) / 100).max(min_ch).min(max_ch);
+        let cores_h = (h - chart_h - sc(12)).max(sc(180));
         state.render_telemetry_chart(fb, x, y, w, chart_h, s, fs);
         state.render_cores_panel(fb, x, y + chart_h + sc(12), w, cores_h, s, fs);
     }
@@ -232,16 +233,24 @@ impl NativeGuiState {
             s,
             UiAction::StepAllCores(1),
         );
-        fb.draw_text_fit(
+        let all_co_lbl = if self.staged_co_set {
+            format!("{:+}", all_co)
+        } else {
+            "BIOS".to_string()
+        };
+        self.draw_button_scaled(
+            fb,
             ac_minus_x + sc(192),
-            y + sc(9),
+            y + sc(6),
             sc(46),
-            &format!("{:+}", all_co),
-            COL_PURPLE,
-            fpx(15.5).min(row_cap(19.5)),
-            min_fpx,
-            true,
-            true,
+            sc(26),
+            &all_co_lbl,
+            fpx(12.5).min(row_cap(17.0)),
+            COL_BG_CARD_ALT,
+            if self.staged_co_set { COL_PURPLE } else { COL_BORDER },
+            if self.staged_co_set { COL_PURPLE } else { COL_TEXT_MUTED },
+            s,
+            UiAction::ToggleCo,
         );
 
         let ac_lbl_w = sc(78);
@@ -258,7 +267,7 @@ impl NativeGuiState {
             false,
         );
 
-        let num_cores = self.snap.cores.len().max(detect_num_cores());
+        let num_cores = self.snap.cores.len().max(1);
         let hdr_max_w = (ac_lbl_x - (x + sc(16)) - sc(12)).max(sc(120));
         fb.draw_text_fit(
             x + sc(16),
@@ -272,23 +281,29 @@ impl NativeGuiState {
             false,
         );
 
-        let cols = 2;
-        let rows = ((num_cores + 1) / 2).max(1) as i32;
-        let card_w = (w - sc(36)) / cols;
-        let card_h = ((h - sc(48)) / rows - sc(6)).max(sc(62));
+        let cols: i32 = if num_cores > 8 { 4 } else { 2 };
+        let cols_usize = cols as usize;
+        let rows = ((num_cores + cols_usize - 1) / cols_usize).max(1) as i32;
+        let pad_x = if cols > 2 { sc(10) } else { sc(12) };
+        let col_gap = if cols > 2 { sc(8) } else { sc(12) };
+        let row_gap = sc(6);
+        let card_w = (w - 2 * pad_x - (cols - 1) * col_gap) / cols;
+        let card_h = ((h - sc(44) - (rows - 1) * row_gap) / rows).max(sc(36));
 
         let cores_clone = self.snap.cores.clone();
         for c in &cores_clone {
             let idx = c.core_id;
-            let col = (idx % 2) as i32;
-            let row = (idx / 2) as i32;
-            let cx = x + sc(12) + col * (card_w + sc(12));
-            let cy = y + sc(38) + row * (card_h + sc(6));
+            let col = (idx % cols_usize) as i32;
+            let row = (idx / cols_usize) as i32;
+            let cx = x + pad_x + col * (card_w + col_gap);
+            let cy = y + sc(38) + row * (card_h + row_gap);
 
             let is_gold = c.cppc_ranking >= 196;
             let is_silver = c.cppc_ranking >= 190 && c.cppc_ranking < 196;
-            let staged_val = self.staged_offsets.get(idx).copied().unwrap_or(c.live_co);
-            let border_col = if staged_val != c.live_co {
+            let staged_opt = self.staged_offsets.get(idx).copied().flatten();
+            let slider_val = staged_opt.unwrap_or(0);
+            let live_differs = Self::core_live_differs_from_effective(c.live_co_opt, staged_opt);
+            let border_col = if live_differs {
                 COL_AMBER
             } else if is_gold {
                 COL_GOLD
@@ -301,10 +316,14 @@ impl NativeGuiState {
             fb.draw_card_thick(cx, cy, card_w, card_h, COL_BG_CARD_ALT, border_col, bdr);
             fb.fill_rect(cx, cy, sc(5).max(3), card_h, border_col);
 
-            let ctrl_h = sc(24);
-            let sy = cy + card_h - ctrl_h - sc(6);
-            let text_band_h = (sy - (cy + sc(5))).max(sc(28));
-            let line_cap_px = ((text_band_h - sc(6)) / 2).max(10) as f64;
+            let ctrl_h = sc(24).min((card_h * 38) / 100).max(sc(14));
+            let sy = cy + card_h - ctrl_h - sc(5).max(2);
+            let top_pad = sc(5).max(2);
+            let text_band_h = (sy - (cy + top_pad)).max(sc(20));
+            let line_cap_px = ((text_band_h - sc(4).max(2)) / 2).max(9) as f64;
+            let card_min_fpx = min_fpx.min(line_cap_px);
+            let in_l = if cols > 2 { sc(10) } else { sc(14) };
+            let in_r = if cols > 2 { sc(8) } else { sc(12) };
 
             let tier_col = if is_gold {
                 COL_GOLD
@@ -313,71 +332,109 @@ impl NativeGuiState {
             } else {
                 COL_TEXT_MUTED
             };
-            let tier_short = if is_gold {
+            let tier_short = if cols > 2 {
+                if is_gold {
+                    format!("CPPC {}•G1", c.cppc_ranking)
+                } else if is_silver {
+                    format!("CPPC {}•S3", c.cppc_ranking)
+                } else {
+                    format!("CPPC {}", c.cppc_ranking)
+                }
+            } else if is_gold {
                 format!("CPPC {} • Gold #1", c.cppc_ranking)
             } else if is_silver {
                 format!("CPPC {} • Silver #3", c.cppc_ranking)
             } else {
                 format!("CPPC {} ({})", c.cppc_ranking, c.recommended_co)
             };
-            let max_tier_w = (card_w * 48) / 100;
-            let tier_fpx = fpx(12.5).min(line_cap_px);
+            let max_tier_w = (card_w * if cols > 2 { 42 } else { 48 }) / 100;
+            let tier_fpx = fpx(if cols > 2 { 11.5 } else { 12.5 }).min(line_cap_px);
             let tw0 = fb.measure_text_px(&tier_short, tier_fpx, true, false);
             let tier_eff_px = if tw0 > max_tier_w {
-                (tier_fpx * (max_tier_w as f64) / (tw0.max(1) as f64)).max(min_fpx)
+                (tier_fpx * (max_tier_w as f64) / (tw0.max(1) as f64)).max(card_min_fpx)
             } else {
                 tier_fpx
             };
             let tier_w = fb
                 .measure_text_px(&tier_short, tier_eff_px, true, false)
                 .min(max_tier_w);
+            let tier_x = cx + card_w - tier_w - in_r;
             fb.draw_text_fit(
-                cx + card_w - tier_w - sc(12),
-                cy + sc(6),
+                tier_x,
+                cy + top_pad,
                 max_tier_w,
                 &tier_short,
                 tier_col,
                 tier_eff_px,
-                min_fpx,
+                card_min_fpx,
                 true,
                 false,
             );
 
-            let core_title_max_w = (card_w - tier_w - sc(34)).max(sc(60));
+            let core_title_max_w = (tier_x - (cx + in_l) - sc(6)).max(sc(28));
+            let core_title = if cols > 2 {
+                format!("Core {} ({})", idx, c.threads)
+            } else {
+                format!("Core {} (cpu {})", idx, c.threads)
+            };
             fb.draw_text_fit(
-                cx + sc(14),
-                cy + sc(5),
+                cx + in_l,
+                cy + top_pad,
                 core_title_max_w,
-                &format!("Core {} (cpu {})", idx, c.threads),
+                &core_title,
                 COL_TEXT_MAIN,
-                fpx(14.5).min(line_cap_px),
-                min_fpx,
+                fpx(if cols > 2 { 13.0 } else { 14.5 }).min(line_cap_px),
+                card_min_fpx,
                 true,
                 false,
             );
 
-            let telem_y = cy + sc(5) + (text_band_h / 2) + sc(2);
-            let telem_str = format!(
-                "{:>4} MHz | {:>4.1}°C | {:.3}V | {:>4.1}W | Live {:+} (Cfg {:+})",
-                c.cur_freq_mhz, c.temp_c, c.voltage_v, c.power_w, c.live_co, c.saved_co
-            );
+            let telem_y = cy + top_pad + (text_band_h / 2) + sc(1).max(1);
+            let live_co_str = c
+                .live_co_opt
+                .map(|v| format!("{:+}", v))
+                .unwrap_or_else(|| "n/a".to_string());
+            let cfg_co_str = c
+                .saved_co_opt
+                .map(|v| format!("{:+}", v))
+                .unwrap_or_else(|| "BIOS".to_string());
+            let telem_str = if cols > 2 {
+                format!(
+                    "{}MHz {:.0}°C {:.2}V L:{} ({})",
+                    c.cur_freq_mhz, c.temp_c, c.voltage_v, live_co_str, cfg_co_str
+                )
+            } else {
+                format!(
+                    "{:>4} MHz | {:>4.1}°C | {:.3}V | {:>4.1}W | Live {} (Cfg {})",
+                    c.cur_freq_mhz, c.temp_c, c.voltage_v, c.power_w, live_co_str, cfg_co_str
+                )
+            };
             fb.draw_text_fit(
-                cx + sc(14),
+                cx + in_l,
                 telem_y,
-                card_w - sc(26),
+                card_w - in_l - in_r,
                 &telem_str,
                 COL_TEXT_MUTED,
-                fpx(12.5).min(line_cap_px),
-                min_fpx,
+                fpx(if cols > 2 { 11.5 } else { 12.5 }).min(line_cap_px),
+                card_min_fpx,
                 false,
                 true,
             );
+
+            let step_w = if cols > 2 { sc(22) } else { sc(28) };
+            let toggle_w = if cols > 2 { sc(44) } else { sc(56) };
+            let ctrl_gap = if cols > 2 { sc(4) } else { sc(6) };
+            let minus_x = cx + in_l;
+            let toggle_x = cx + card_w - in_r - toggle_w;
+            let plus_x = toggle_x - ctrl_gap - step_w;
+            let slider_x = minus_x + step_w + ctrl_gap;
+            let slider_w = (plus_x - ctrl_gap - slider_x).max(sc(20));
 
             self.draw_button_scaled(
                 fb,
-                cx + sc(14),
+                minus_x,
                 sy,
-                sc(28),
+                step_w,
                 ctrl_h,
                 "-",
                 fpx(15.0).min(row_cap(19.0)),
@@ -389,11 +446,11 @@ impl NativeGuiState {
             );
             self.draw_slider(
                 fb,
-                cx + sc(48),
+                slider_x,
                 sy,
-                (card_w - sc(158)).max(sc(60)),
+                slider_w,
                 ctrl_h,
-                staged_val as i32,
+                slider_val as i32,
                 -50,
                 10,
                 COL_CYAN,
@@ -402,9 +459,9 @@ impl NativeGuiState {
             );
             self.draw_button_scaled(
                 fb,
-                cx + card_w - sc(102),
+                plus_x,
                 sy,
-                sc(28),
+                step_w,
                 ctrl_h,
                 "+",
                 fpx(15.0).min(row_cap(19.0)),
@@ -414,16 +471,37 @@ impl NativeGuiState {
                 s,
                 UiAction::StepCore(idx, 1),
             );
-            fb.draw_text_fit(
-                cx + card_w - sc(66),
-                sy + sc(3),
-                sc(54),
-                &format!("{:+}", staged_val),
-                COL_CYAN,
-                fpx(17.5).min(row_cap(21.0)),
-                min_fpx,
-                true,
-                true,
+            let core_co_lbl = match staged_opt {
+                Some(v) => format!("{:+}", v),
+                None => "BIOS".to_string(),
+            };
+            let toggle_col = if staged_opt.is_some() {
+                COL_CYAN
+            } else if live_differs {
+                COL_AMBER
+            } else {
+                COL_BORDER
+            };
+            let toggle_text_col = if staged_opt.is_some() {
+                COL_CYAN
+            } else if live_differs {
+                COL_AMBER
+            } else {
+                COL_TEXT_MUTED
+            };
+            self.draw_button_scaled(
+                fb,
+                toggle_x,
+                sy,
+                toggle_w,
+                ctrl_h,
+                &core_co_lbl,
+                fpx(12.5).min(row_cap(17.0)),
+                COL_BG_CARD,
+                toggle_col,
+                toggle_text_col,
+                s,
+                UiAction::ToggleCoreCo(idx),
             );
         }
     }

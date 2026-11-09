@@ -1,16 +1,30 @@
 [Unit]
 Description=CPUAdjust — AMD Ryzen 7000 SMU Curve Optimizer & Thermal Startup Daemon
-Documentation=file:///opt/projects/CPUAdjust/README.md
 After=local-fs.target systemd-modules-load.service
 Before=multi-user.target
 
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/opt/projects/CPUAdjust
-ExecStart=/opt/projects/CPUAdjust/target/release/cpu-adjust --config /opt/projects/CPUAdjust/config.toml daemon
+ExecStart=/usr/local/bin/cpu-adjust --config /etc/cpu-adjust/config.toml daemon
 Restart=on-failure
 RestartSec=5
+# Exit status 75 (EX_TEMPFAIL) indicates another cpu-adjust daemon already holds /run/cpu-adjust/daemon.lock;
+# do not restart or delete the existing daemon's lock directory.
+RestartPreventExitStatus=75
+SuccessExitStatus=75
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=-/etc/cpu-adjust
+RuntimeDirectory=cpu-adjust
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+PrivateTmp=yes
+MemoryMax=128M
+TasksMax=64
+IPAddressDeny=any
+IPAddressAllow=localhost
 StandardOutput=journal
 StandardError=journal
 
