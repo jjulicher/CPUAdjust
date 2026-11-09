@@ -64,7 +64,7 @@ if [[ ! -e "${CONFIG_FILE}" ]]; then
     if [[ -n "${LEGACY_CONFIG}" && -f "${LEGACY_CONFIG}" && ! -L "${LEGACY_CONFIG}" ]]; then
         TMP_MIGRATE="$(mktemp "${CONFIG_DIR}/.migrate.XXXXXX")"
         chmod 0600 "${TMP_MIGRATE}"
-        if cp --no-dereference --preserve=none "${LEGACY_CONFIG}" "${TMP_MIGRATE}" 2>/dev/null && [[ -f "${TMP_MIGRATE}" && ! -L "${TMP_MIGRATE}" ]]; then
+        if cp --no-dereference --no-preserve=all "${LEGACY_CONFIG}" "${TMP_MIGRATE}" && [[ -f "${TMP_MIGRATE}" && ! -L "${TMP_MIGRATE}" ]]; then
             echo "[4/6] Migrating legacy config from installed unit (${LEGACY_CONFIG}) to ${CONFIG_FILE} (root:cpu-adjust 0660)..."
             install -o root -g cpu-adjust -m 0660 "${TMP_MIGRATE}" "${CONFIG_FILE}"
             rm -f "${TMP_MIGRATE}"
@@ -73,6 +73,8 @@ if [[ ! -e "${CONFIG_FILE}" ]]; then
             MIGRATED=1
         else
             rm -f "${TMP_MIGRATE}"
+            echo "[4/6] WARNING: could not copy legacy config ${LEGACY_CONFIG}; installing the no-op example instead." >&2
+            echo "      Re-apply your settings by copying them into ${CONFIG_FILE} manually." >&2
         fi
     fi
     if [[ "${MIGRATED}" -eq 0 ]]; then
