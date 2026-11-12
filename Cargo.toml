@@ -2,9 +2,29 @@
 name = "cpu-adjust"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.70"
 description = "AMD Ryzen 7000 (Raphael) SMU Curve Optimizer, PBO, AMD P-State, & iGPU DPM control daemon, native X11 GUI, TUI, and CLI"
 license = "GPL-2.0-only"
+repository = "https://github.com/jjulicher/CPUAdjust"
+readme = "README.md"
+keywords = ["amd", "ryzen", "smu", "pbo", "undervolt"]
+categories = ["command-line-utilities", "gui", "hardware-support", "os::linux-apis"]
+build = "build.rs"
 
 [[bin]]
 name = "cpu-adjust"
 path = "src/main.rs"
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.test]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Keep panic = "unwind" (default) so daemon worker catch_unwind fault isolation remains active.

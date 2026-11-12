@@ -1,0 +1,60 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: Rust Binary, Tests & Kernel Module (Ubuntu x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system build & runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libx11-dev \
+            libcairo2 \
+            "linux-headers-$(uname -r)"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Strict compiler check (all targets)
+        run: make check
+
+      - name: Run unit, fake-sysfs/SMU & GUI rendering tests
+        run: make test
+
+      - name: Build optimized release binary
+        run: make release
+
+      - name: Smoke-test CLI entrypoint
+        run: ./target/release/cpu-adjust --help
+
+      - name: Build ryzen_smu kernel module against runner kernel headers
+        run: make driver
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpu-adjust-linux-x86_64
+          path: target/release/cpu-adjust
+          if-no-files-found: error

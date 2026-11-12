@@ -2,6 +2,7 @@
 
 **AMD Ryzen 7000 (*Raphael* / Zen 4) SMU Curve Optimizer, PBO Power & Thermal Limit Daemon, CLI, Native X11 Vector GUI, and Interactive TUI.**
 
+[![Build & Test](https://github.com/jjulicher/CPUAdjust/actions/workflows/build.yml/badge.svg)](https://github.com/jjulicher/CPUAdjust/actions/workflows/build.yml)
 [![License: GPL v2](https://img.shields.io/badge/License-GPL_v2-blue.svg)](LICENSE)
 
 ---
@@ -91,6 +92,11 @@
 │   │       ├── igpu.rs            # Raphael RDNA2 iGPU DPM Performance Levels & VRAM/GTT Telemetry
 │   │       └── instructions.rs    # HardwareSubsystem enablement & setup guide page when inactive
 │   └── tui.rs                     # Interactive keyboard-driven terminal UI dashboard
+├── Cargo.toml                     # Package manifest & release/dev/test optimization profiles (zero external crates)
+├── build.rs                       # Native Linux linker discovery (pkg-config / libX11 / libdl) & target checks
+├── Makefile                       # Top-level build targets (Rust binary, tests, ryzen_smu module, DKMS, install)
+├── .cargo/config.toml             # Cargo build aliases & Zen 4 tuning notes
+├── .github/workflows/build.yml    # GitHub Actions CI pipeline (compile check, test suite, release binary & kernel module)
 ├── driver/ryzen_smu/              # Vendored ryzen_smu v0.1.7 Linux kernel module (install via DKMS)
 ├── scripts/install.sh             # Release installer (binary, root:root 0755 /etc/cpu-adjust, root:cpu-adjust 0660 config.toml, systemd unit)
 ├── config.example.toml            # Default no-op configuration template installed to /etc/cpu-adjust/config.toml
@@ -101,25 +107,144 @@
 
 ---
 
+## Building from Source
+
+`cpu-adjust` is written in **pure Rust (`std` only — zero external Cargo crate dependencies)**, so Cargo builds work completely offline without downloading third-party crates. A single `cpu-adjust` binary contains the root monitoring daemon, native X11 GUI, terminal TUI, and CLI.
+
+### 1. Build Prerequisites
+
+| Component | Requirement | Purpose |
+| :--- | :--- | :--- |
+| **Rust Toolchain** | `rustc` & `cargo` **≥ 1.70** (2021 edition) | Compiles `cpu-adjust` (`x86_64-unknown-linux-gnu`) |
+| **C Toolchain & Make** | `gcc` (or `clang`), `make`, `pkg-config` | Native binary linking & kernel module build |
+| **X11 Development Library** | `libX11` headers & link symlink (`libX11.so`) | Linked at build time for `cpu-adjust gui` |
+| **Cairo 2D Library** *(optional runtime)* | `libcairo.so.2` | Loaded dynamically via `dlopen(3)` for anti-aliased GUI text (falls back to built-in bitmap font if absent; no `-dev` package needed) |
+| **Kernel Headers & DKMS** *(driver)* | `dkms` + headers matching `uname -r` | Builds & auto-rebuilds `driver/ryzen_smu` (`ryzen_smu.ko`) across kernel updates |
+
+Install prerequisites for your Linux distribution:
+
+```bash
+# Ubuntu / Debian
+sudo apt update
+sudo apt install build-essential pkg-config libx11-dev libcairo2 dkms "linux-headers-$(uname -r)" rustc cargo
+
+# Fedora / RHEL
+sudo dnf install gcc make pkgconf-pkg-config libX11-devel cairo dkms "kernel-devel-$(uname -r)" rust cargo
+
+# Arch Linux
+sudo pacman -S --needed base-devel pkgconf libx11 cairo dkms linux-headers rust
+
+# openSUSE Tumbleweed / Leap
+sudo zypper install gcc make pkg-config libX11-devel libcairo2 dkms kernel-default-devel rust cargo
+```
+
+> **Tip:** If your distribution packages a Rust toolchain older than `1.70`, install a current stable toolchain via [`rustup`](https://rustup.rs/).
+
+### 2. Building with `make` (Recommended)
+
+The root [`Makefile`](Makefile) wraps both the Cargo build and the vendored `ryzen_smu` kernel module:
+
+```bash
+# Clone the repository
+git clone https://github.com/jjulicher/CPUAdjust.git
+cd CPUAdjust
+
+# Build optimized release binary -> target/release/cpu-adjust
+# (opt-level = 3, thin LTO, codegen-units = 1, stripped symbols)
+make
+
+# Optional: build with AMD Zen 4 (Ryzen 7000 / Raphael) native instruction tuning (-C target-cpu=znver4)
+make ZEN4=1
+
+# Build unoptimized debug binary -> target/debug/cpu-adjust
+make debug
+
+# Run warning-strict compiler checks across all targets
+make check
+
+# Run the 41-test unit, fake-sysfs/SMU, and multi-resolution GUI layout suite
+make test
+
+# Compile standalone driver/ryzen_smu/ryzen_smu.ko against running kernel headers
+make driver
+
+# Clean Rust build artifacts (or 'make distclean' to also clean kernel module artifacts)
+make clean
+
+# List all available Makefile targets
+make help
+```
+
+### 3. Building Directly with `cargo`
+
+[`Cargo.toml`](Cargo.toml), [`build.rs`](build.rs), and [`.cargo/config.toml`](.cargo/config.toml) configure native `libX11`/`libdl` linking and Cargo aliases out of the box:
+
+```bash
+# Standard release build (uses Cargo.lock and [profile.release])
+cargo build --release --locked
+# or via the .cargo/config.toml alias:
+cargo build-release
+
+# Host-tuned Zen 4 release build
+RUSTFLAGS="-C target-cpu=znver4" cargo build --release --locked
+
+# Custom X11 library path (if libX11.so is in a non-standard prefix and pkg-config is unavailable)
+X11_LIB_DIR=/opt/X11/lib cargo build --release --locked
+
+# Run all unit, daemon security, fake-SMU, and offscreen Cairo/X11 framebuffer tests
+cargo test --all-targets --locked
+# or via alias:
+cargo test-all
+```
+
+### 4. Building & Loading the `ryzen_smu` Kernel Module
+
+`cpu-adjust` requires `/sys/kernel/ryzen_smu_drv/` provided by the vendored `ryzen_smu` v0.1.7 kernel module:
+
+- **Option A — DKMS Installation (Recommended; survives kernel updates):**
+  ```bash
+  sudo make dkms-install
+  sudo modprobe ryzen_smu
+  # Optional: auto-load ryzen_smu on boot before cpu-adjust.service starts
+  echo "ryzen_smu" | sudo tee /etc/modules-load.d/ryzen_smu.conf
+  ```
+- **Option B — Standalone `.ko` Build (Current kernel only, without DKMS):**
+  ```bash
+  make driver
+  sudo insmod driver/ryzen_smu/ryzen_smu.ko
+  cat /sys/kernel/ryzen_smu_drv/drv_version   # Expect: 0.1.7
+  ```
+
+---
+
 ## Installation
 
 ```bash
-# 1. Install the ryzen_smu kernel module via DKMS and load it:
-sudo cp -r driver/ryzen_smu /usr/src/ryzen_smu-0.1.7
-sudo dkms add -m ryzen_smu -v 0.1.7
-sudo dkms build -m ryzen_smu -v 0.1.7 && sudo dkms install -m ryzen_smu -v 0.1.7
+# 1. Build and install the ryzen_smu v0.1.7 kernel module via DKMS and load it on boot:
+sudo make dkms-install
 sudo modprobe ryzen_smu
+echo "ryzen_smu" | sudo tee /etc/modules-load.d/ryzen_smu.conf
 
-# 2. Build and install cpu-adjust, /etc/cpu-adjust/config.toml, and cpu-adjust.service:
-sudo ./scripts/install.sh
+# 2. Build and install cpu-adjust, /etc/cpu-adjust/config.toml, desktop entry, and cpu-adjust.service:
+sudo make install
+# (equivalent to: sudo ./scripts/install.sh)
 
 # 3. Add your user to the 'cpu-adjust' group so GUI/TUI/CLI can edit /etc/cpu-adjust/config.toml
 #    (log out and back in, or run 'newgrp cpu-adjust', for group membership to take effect):
 sudo usermod -aG cpu-adjust "$USER"
 newgrp cpu-adjust
 
-# 4. Verify the service status (scripts/install.sh automatically enables and restarts cpu-adjust.service):
+# 4. Verify the service status (install.sh automatically enables and restarts cpu-adjust.service):
 sudo systemctl status cpu-adjust.service
+sudo journalctl -u cpu-adjust.service -f
+```
+
+To uninstall the daemon unit, desktop launcher, and `/usr/local/bin/cpu-adjust` (while preserving `/etc/cpu-adjust/config.toml`):
+
+```bash
+sudo make uninstall
+# Optional: also remove the DKMS kernel module
+sudo make dkms-uninstall
 ```
 
 ### Upgrading & Legacy Config Migration
@@ -180,22 +305,6 @@ cpu-adjust set-igpu-dpm auto
 cpu-adjust set-gfx-co -10
 cpu-adjust set-soc-limits 30 45
 cpu-adjust set-scalar 1
-```
-
----
-
-## Building & Testing
-
-```bash
-# Build optimized release binary
-cargo build --release
-
-# Run unit & multi-resolution GUI layout verification tests (uses isolated fake sysfs in temp dirs)
-cargo test
-
-# Manage background systemd service
-sudo systemctl status cpu-adjust.service
-sudo journalctl -u cpu-adjust.service -f
 ```
 
 ---

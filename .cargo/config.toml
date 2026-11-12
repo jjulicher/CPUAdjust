@@ -1,0 +1,19 @@
+# Cargo build configuration for CPUAdjust
+# Pure-Rust std + native libX11 link + optional runtime libcairo.so.2 (dlopen)
+#
+# Note: Do not set `[build] target = "..."` here so Cargo writes release
+# binaries to `target/release/cpu-adjust` as expected by `scripts/install.sh`
+# and `Makefile`.
+#
+# For AMD Zen 4 (Ryzen 7000 / Raphael) host-tuned builds, run:
+#   RUSTFLAGS="-C target-cpu=znver4" cargo build-release
+# or:
+#   make ZEN4=1
+
+[alias]
+build-release = "build --release --locked"
+check-all = "check --all-targets --locked"
+test-all = "test --all-targets --locked"
+
+[term]
+color = "auto"
