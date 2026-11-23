@@ -349,7 +349,11 @@ impl NativeGuiState {
         // Row 2: Min & Max Scaling Frequency Sliders
         let b2y = b1y + box_h + sc(12);
         let hw_min = self.snap.pstate.cpuinfo_min_freq_mhz.max(400) as i32;
-        let hw_max = self.snap.pstate.cpuinfo_max_freq_mhz.max(5535) as i32;
+        let hw_max = if self.snap.pstate.cpuinfo_max_freq_mhz > 0 {
+            (self.snap.pstate.cpuinfo_max_freq_mhz as i32).max(hw_min)
+        } else {
+            5500i32.max(hw_min)
+        };
 
         // Box 3: Min Frequency
         fb.draw_card_thick(b1x, b2y, box_w, box_h, COL_BG_CARD_ALT, COL_BORDER, bdr);

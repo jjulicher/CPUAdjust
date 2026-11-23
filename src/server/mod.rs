@@ -62,6 +62,102 @@ pub fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Outcome of reconciling a loaded configuration file against the currently loaded CPU.
+#[derive(Debug, Clone)]
+pub struct CpuReconcileOutcome {
+    pub config: CpuAdjustConfig,
+    pub mtime: Option<SystemTime>,
+    pub was_reset: bool,
+    pub notice: Option<String>,
+}
+
+/// Reconciles `cfg` against `smu.cpu_model_name()`:
+/// - If `cfg.cpu_model` is `Some(saved)` and differs from the loaded CPU, resets `config_path` to
+///   pure BIOS defaults stamped for the loaded CPU.
+/// - If `cfg.cpu_model` is `None` (legacy config) and fails `validate_config_topology`, resets
+///   `config_path` to pure BIOS defaults stamped for the loaded CPU.
+/// - Otherwise stamps `cpu_model` if missing (best-effort) and preserves `cfg`.
+pub fn reconcile_config_for_cpu(
+    smu: &RyzenSmu,
+    config_path: &Path,
+    mut cfg: CpuAdjustConfig,
+) -> CpuReconcileOutcome {
+    let current_cpu = smu.cpu_model_name();
+    if let Some(ref saved) = cfg.cpu_model {
+        if saved != &current_cpu {
+            let reset_cfg = CpuAdjustConfig::default_for_cpu(&current_cpu);
+            if let Err(e) = CpuAdjustConfig::overwrite_file_forced(config_path, |c| {
+                *c = reset_cfg.clone();
+                Ok(())
+            }) {
+                eprintln!(
+                    "[cpu-adjust] Warning: failed to reset {} after CPU change: {}",
+                    config_path.display(),
+                    e
+                );
+            }
+            let notice = format!(
+                "New CPU detected (config was for '{}', loaded CPU is '{}'); reset {} to BIOS defaults",
+                saved,
+                current_cpu,
+                config_path.display()
+            );
+            eprintln!("[cpu-adjust] {}", notice);
+            return CpuReconcileOutcome {
+                config: reset_cfg,
+                mtime: file_mtime(config_path),
+                was_reset: true,
+                notice: Some(notice),
+            };
+        }
+        return CpuReconcileOutcome {
+            config: cfg,
+            mtime: file_mtime(config_path),
+            was_reset: false,
+            notice: None,
+        };
+    }
+
+    if let Err(topo_err) = validate_config_topology(&cfg, &smu.cpu_dir) {
+        let reset_cfg = CpuAdjustConfig::default_for_cpu(&current_cpu);
+        if let Err(e) = CpuAdjustConfig::overwrite_file_forced(config_path, |c| {
+            *c = reset_cfg.clone();
+            Ok(())
+        }) {
+            eprintln!(
+                "[cpu-adjust] Warning: failed to reset {} after CPU change: {}",
+                config_path.display(),
+                e
+            );
+        }
+        let notice = format!(
+            "New CPU detected (legacy config incompatible with '{}': {}); reset {} to BIOS defaults",
+            current_cpu,
+            topo_err,
+            config_path.display()
+        );
+        eprintln!("[cpu-adjust] {}", notice);
+        return CpuReconcileOutcome {
+            config: reset_cfg,
+            mtime: file_mtime(config_path),
+            was_reset: true,
+            notice: Some(notice),
+        };
+    }
+
+    cfg.cpu_model = Some(current_cpu.clone());
+    let _ = CpuAdjustConfig::update_file(config_path, |c| {
+        c.cpu_model = Some(current_cpu.clone());
+        Ok(())
+    });
+    CpuReconcileOutcome {
+        config: cfg,
+        mtime: file_mtime(config_path),
+        was_reset: false,
+        notice: None,
+    }
+}
+
 /// Validates that `addr` parses as a `SocketAddr` whose IP is strictly `127.0.0.1` or `::1`.
 /// Refuses all other addresses (including `127.0.0.2`, `0.0.0.0`, LAN IPs, etc.) so it agrees with the `Host` allowlist.
 pub fn validate_loopback_bind_addr(addr: &str) -> Result<SocketAddr, String> {
@@ -407,7 +503,7 @@ impl SystemSnapshot {
             .collect();
         Self {
             drv_loaded: false,
-            cpu_name: "AMD Ryzen 7000 Series".to_string(),
+            cpu_name: "AMD Ryzen Series".to_string(),
             board_name: "AMD AM5 Platform".to_string(),
             from_daemon: false,
             boot_baseline_co_available: false,
@@ -448,6 +544,7 @@ impl SystemSnapshot {
         let is_non_fatal_warning = |e: &str| {
             e.contains("clamped by firmware")
                 || e.contains("stops managing; current value stays active until reboot")
+                || e.contains("New CPU detected")
         };
         if !self.from_daemon {
             if self.apply_status == "error"
@@ -1154,74 +1251,155 @@ impl DaemonSharedState {
                                 eprintln!("Config warning ({}): {}", config_path.display(), w);
                             }
                             empty_file_since_ms = None;
-                            let effective_mtime = fd_mtime.or(current_mtime);
-                            last_disk_mtime = effective_mtime;
-                            let mtime_ms = mtime_to_ms(effective_mtime);
-
-                            if let Err(topo_err) =
-                                validate_config_topology(&disk_cfg, &smu.cpu_dir)
-                            {
-                                eprintln!(
-                                    "[cpu-adjust] Topology validation error in {}: {}",
-                                    config_path.display(),
-                                    topo_err
-                                );
-                                config_parse_error = true;
-                                retry_count = 0;
-                                next_retry_at_ms = 0;
-                                apply_status = "error".to_string();
-                                apply_errors = vec![topo_err];
-                                if from_daemon {
-                                    applied_config_mtime_ms = mtime_ms;
-                                    applied_at_ms = now_ms();
-                                }
-                                did_mutate_apply_state = true;
+                            let current_cpu = smu.cpu_model_name();
+                            let cpu_mismatch_notice = if from_daemon {
+                                disk_cfg
+                                    .cpu_model
+                                    .as_ref()
+                                    .filter(|saved| *saved != &current_cpu)
+                                    .map(|saved| {
+                                        format!(
+                                            "New CPU detected (config was for '{}', loaded CPU is '{}'); reset {} to BIOS defaults",
+                                            saved,
+                                            current_cpu,
+                                            config_path.display()
+                                        )
+                                    })
                             } else {
-                                saved_config = disk_cfg.clone();
-                                config = disk_cfg;
-                                config_parse_error = false;
-                                if from_daemon {
-                                    ensure_boot_baseline(
-                                        &smu,
-                                        from_daemon,
-                                        &mut boot_baseline,
-                                        &mut boot_baseline_checked,
+                                None
+                            };
+
+                            if let Some(notice) = cpu_mismatch_notice {
+                                let reset_cfg = CpuAdjustConfig::default_for_cpu(&current_cpu);
+                                if let Err(e) =
+                                    CpuAdjustConfig::overwrite_file_forced(&config_path, |c| {
+                                        *c = reset_cfg.clone();
+                                        Ok(())
+                                    })
+                                {
+                                    eprintln!(
+                                        "[cpu-adjust] Warning: failed to reset {} after CPU change: {}",
+                                        config_path.display(),
+                                        e
                                     );
-                                    let (res, next_applied) = apply_config_with_baseline(
-                                        &smu,
-                                        &config,
-                                        last_applied_config.as_ref(),
-                                        boot_baseline.as_ref(),
-                                    );
-                                    last_applied_config = next_applied;
-                                    if let Some(ref applied_cfg) = last_applied_config {
-                                        BootBaseline::save_last_applied(&smu, applied_cfg);
-                                    }
-                                    applied_config_mtime_ms = mtime_ms;
-                                    applied_at_ms = now_ms();
-                                    last_driver_loaded = smu.is_driver_loaded();
-                                    did_apply_this_tick = true;
-                                    if res.is_ok() {
-                                        limit_baseline =
-                                            AppliedLimitBaseline::capture_from_smu(&smu, &config);
-                                        apply_status = "ok".to_string();
-                                        let mut warnings = limit_baseline.clamp_warnings.clone();
-                                        warnings.extend(res.warnings);
-                                        apply_errors = warnings;
-                                        retry_count = 0;
-                                        next_retry_at_ms = 0;
-                                    } else {
-                                        apply_status = "error".to_string();
-                                        apply_errors = res.errors;
-                                        retry_count = 1;
-                                        next_retry_at_ms = now_ms() + 30_000;
-                                    }
-                                } else {
-                                    // Offline fallback mode (#35): clear stale parse errors once valid
-                                    apply_status = "offline".to_string();
-                                    apply_errors.clear();
                                 }
+                                eprintln!("[cpu-adjust] {}", notice);
+                                let effective_mtime =
+                                    file_mtime(&config_path).or(fd_mtime).or(current_mtime);
+                                last_disk_mtime = effective_mtime;
+                                let mtime_ms = mtime_to_ms(effective_mtime);
+                                saved_config = reset_cfg.clone();
+                                config = reset_cfg;
+                                config_parse_error = false;
+                                ensure_boot_baseline(
+                                    &smu,
+                                    from_daemon,
+                                    &mut boot_baseline,
+                                    &mut boot_baseline_checked,
+                                );
+                                let (res, next_applied) = apply_config_with_baseline(
+                                    &smu,
+                                    &config,
+                                    last_applied_config.as_ref(),
+                                    boot_baseline.as_ref(),
+                                );
+                                last_applied_config = next_applied;
+                                if let Some(ref applied_cfg) = last_applied_config {
+                                    BootBaseline::save_last_applied(&smu, applied_cfg);
+                                }
+                                applied_config_mtime_ms = mtime_ms;
+                                applied_at_ms = now_ms();
+                                last_driver_loaded = smu.is_driver_loaded();
+                                did_apply_this_tick = true;
                                 did_mutate_apply_state = true;
+                                if res.is_ok() {
+                                    limit_baseline =
+                                        AppliedLimitBaseline::capture_from_smu(&smu, &config);
+                                    apply_status = "ok".to_string();
+                                    let mut reset_warnings = vec![notice];
+                                    reset_warnings.extend(limit_baseline.clamp_warnings.clone());
+                                    reset_warnings.extend(res.warnings);
+                                    apply_errors = reset_warnings;
+                                    retry_count = 0;
+                                    next_retry_at_ms = 0;
+                                } else {
+                                    apply_status = "error".to_string();
+                                    let mut errs = vec![notice];
+                                    errs.extend(res.errors);
+                                    apply_errors = errs;
+                                    retry_count = 1;
+                                    next_retry_at_ms = now_ms() + 30_000;
+                                }
+                            } else {
+                                let effective_mtime = fd_mtime.or(current_mtime);
+                                last_disk_mtime = effective_mtime;
+                                let mtime_ms = mtime_to_ms(effective_mtime);
+
+                                if let Err(topo_err) =
+                                    validate_config_topology(&disk_cfg, &smu.cpu_dir)
+                                {
+                                    eprintln!(
+                                        "[cpu-adjust] Topology validation error in {}: {}",
+                                        config_path.display(),
+                                        topo_err
+                                    );
+                                    config_parse_error = true;
+                                    retry_count = 0;
+                                    next_retry_at_ms = 0;
+                                    apply_status = "error".to_string();
+                                    apply_errors = vec![topo_err];
+                                    if from_daemon {
+                                        applied_config_mtime_ms = mtime_ms;
+                                        applied_at_ms = now_ms();
+                                    }
+                                    did_mutate_apply_state = true;
+                                } else {
+                                    saved_config = disk_cfg.clone();
+                                    config = disk_cfg;
+                                    config_parse_error = false;
+                                    if from_daemon {
+                                        ensure_boot_baseline(
+                                            &smu,
+                                            from_daemon,
+                                            &mut boot_baseline,
+                                            &mut boot_baseline_checked,
+                                        );
+                                        let (res, next_applied) = apply_config_with_baseline(
+                                            &smu,
+                                            &config,
+                                            last_applied_config.as_ref(),
+                                            boot_baseline.as_ref(),
+                                        );
+                                        last_applied_config = next_applied;
+                                        if let Some(ref applied_cfg) = last_applied_config {
+                                            BootBaseline::save_last_applied(&smu, applied_cfg);
+                                        }
+                                        applied_config_mtime_ms = mtime_ms;
+                                        applied_at_ms = now_ms();
+                                        last_driver_loaded = smu.is_driver_loaded();
+                                        did_apply_this_tick = true;
+                                        if res.is_ok() {
+                                            limit_baseline =
+                                                AppliedLimitBaseline::capture_from_smu(&smu, &config);
+                                            apply_status = "ok".to_string();
+                                            let mut warnings = limit_baseline.clamp_warnings.clone();
+                                            warnings.extend(res.warnings);
+                                            apply_errors = warnings;
+                                            retry_count = 0;
+                                            next_retry_at_ms = 0;
+                                        } else {
+                                            apply_status = "error".to_string();
+                                            apply_errors = res.errors;
+                                            retry_count = 1;
+                                            next_retry_at_ms = now_ms() + 30_000;
+                                        }
+                                    } else {
+                                        // Offline fallback mode (#35): clear stale parse errors once valid
+                                        apply_status = "offline".to_string();
+                                        apply_errors.clear();
+                                    }
+                                    did_mutate_apply_state = true;
+                                }
                             }
                         }
                         Err(ConfigLoadError::Transient(msg)) => {
@@ -3592,5 +3770,175 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_new_cpu_detection_resets_config_to_defaults() {
+        use crate::smu::CODENAME_GRANITERIDGE;
+
+        // 1. Saved config with cpu_model = 7700X loaded on a 9900X -> reconcile_config_for_cpu
+        //    must reset config.toml to BIOS defaults stamped with 9900X.
+        {
+            let root = unique_temp_dir("reconcile_cpu_mismatch");
+            let smu_9900x = populate_fake_sysfs(&root, 12, CODENAME_GRANITERIDGE);
+            let cfg_path = root.join("config.toml");
+
+            let mut old_cfg =
+                CpuAdjustConfig::default_for_cpu("AMD Ryzen 7 7700X 8-Core Processor");
+            old_cfg.tctl_max_c = Some(87);
+            old_cfg.ppt_limit_w = Some(130);
+            old_cfg.core_offsets = vec![-15, -21, -20, -21, -12, -21, -12, -16];
+            old_cfg.save_to_path(&cfg_path).unwrap();
+
+            let loaded = CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
+            let outcome = reconcile_config_for_cpu(&smu_9900x, &cfg_path, loaded);
+            assert!(outcome.was_reset, "expected CPU mismatch to trigger reset");
+            assert!(
+                outcome
+                    .notice
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("New CPU detected"),
+                "expected New CPU detected notice, got {:?}",
+                outcome.notice
+            );
+            let expected =
+                CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
+            assert_eq!(outcome.config, expected);
+            let on_disk = CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
+            assert_eq!(on_disk, expected);
+        }
+
+        // 2. Legacy config (cpu_model = None) with incompatible 8-core CO loaded on 12-core 9900X
+        //    -> reconcile_config_for_cpu must reset config.toml to BIOS defaults stamped with 9900X.
+        {
+            let root = unique_temp_dir("reconcile_legacy_incompatible");
+            let smu_9900x = populate_fake_sysfs(&root, 12, CODENAME_GRANITERIDGE);
+            let cfg_path = root.join("config.toml");
+
+            let mut legacy_cfg = CpuAdjustConfig::default();
+            legacy_cfg.tctl_max_c = Some(87);
+            legacy_cfg.core_offsets = vec![-15, -21, -20, -21, -12, -21, -12, -16];
+            legacy_cfg.save_to_path(&cfg_path).unwrap();
+
+            let loaded = CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
+            assert_eq!(loaded.cpu_model, None);
+            let outcome = reconcile_config_for_cpu(&smu_9900x, &cfg_path, loaded);
+            assert!(
+                outcome.was_reset,
+                "legacy incompatible config must reset on new CPU"
+            );
+            assert!(outcome
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("New CPU detected"));
+            let expected =
+                CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
+            assert_eq!(outcome.config, expected);
+            assert_eq!(CpuAdjustConfig::load_from_path(&cfg_path).unwrap(), expected);
+        }
+
+        // 3. Legacy config (cpu_model = None) compatible with loaded CPU -> preserved & stamped.
+        {
+            let root = unique_temp_dir("reconcile_legacy_compatible");
+            let smu_9900x = populate_fake_sysfs(&root, 12, CODENAME_GRANITERIDGE);
+            let cfg_path = root.join("config.toml");
+
+            let mut legacy_compat = CpuAdjustConfig::default();
+            legacy_compat.tctl_max_c = Some(88);
+            legacy_compat.all_core_offset = Some(-10);
+            legacy_compat.save_to_path(&cfg_path).unwrap();
+
+            let loaded = CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
+            let outcome = reconcile_config_for_cpu(&smu_9900x, &cfg_path, loaded);
+            assert!(
+                !outcome.was_reset,
+                "compatible legacy config must be preserved"
+            );
+            assert_eq!(outcome.notice, None);
+            assert_eq!(outcome.config.tctl_max_c, Some(88));
+            assert_eq!(outcome.config.all_core_offset, Some(-10));
+            assert_eq!(
+                outcome.config.cpu_model.as_deref(),
+                Some("AMD Ryzen 9 9900X 12-Core Processor")
+            );
+            let on_disk = CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
+            assert_eq!(on_disk, outcome.config);
+        }
+
+        // 4. DaemonSharedState::step_unlocked resets a config with mismatched cpu_model on disk
+        //    without sending any foreign CPU limits/CO to SMU, and reports non-fatal notice.
+        {
+            let root = unique_temp_dir("daemon_step_cpu_mismatch");
+            let smu_9900x = populate_fake_sysfs(&root, 12, CODENAME_GRANITERIDGE);
+            let cfg_path = root.join("config.toml");
+
+            let initial_cfg =
+                CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
+            initial_cfg.save_to_path(&cfg_path).unwrap();
+            let state = Arc::new(Mutex::new(DaemonSharedState::new_with_mtime(
+                smu_9900x.clone(),
+                cfg_path.clone(),
+                initial_cfg.clone(),
+                file_mtime(&cfg_path),
+                true,
+                None,
+            )));
+            smu_9900x.clear_recorded_commands();
+
+            // Place a foreign 7700X config on disk
+            let mut foreign_cfg =
+                CpuAdjustConfig::default_for_cpu("AMD Ryzen 7 7700X 8-Core Processor");
+            foreign_cfg.tctl_max_c = Some(80);
+            foreign_cfg.ppt_limit_w = Some(105);
+            foreign_cfg.core_offsets = vec![-25; 8];
+            foreign_cfg.save_to_path(&cfg_path).unwrap();
+            bump_file_mtime(&cfg_path, 2);
+
+            let snap = DaemonSharedState::step_unlocked(&state, false);
+            assert_eq!(snap.apply_status, "ok");
+            assert!(
+                snap.apply_errors
+                    .iter()
+                    .any(|e| e.contains("New CPU detected")),
+                "expected New CPU detected notice in apply_errors, got: {:?}",
+                snap.apply_errors
+            );
+            let (code, summary) = snap.apply_state_summary(snap.config_mtime_ms);
+            assert_eq!(code, "ok", "New CPU detected notice must keep status ok: {}", summary);
+            assert!(summary.contains("New CPU detected"), "got: {}", summary);
+
+            let expected =
+                CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
+            assert_eq!(snap.config, expected);
+            assert_eq!(CpuAdjustConfig::load_from_path(&cfg_path).unwrap(), expected);
+            let write_cmds: Vec<_> = smu_9900x
+                .recorded_commands()
+                .into_iter()
+                .filter(|(_, op, _)| {
+                    !matches!(
+                        *op,
+                        crate::smu::cmd::RSMU_GET_DLDO_PSM_MARGIN
+                            | crate::smu::cmd::RSMU_GET_GFX_DLDO_PSM_MARGIN
+                            | crate::smu::cmd::RSMU_GET_FIT_LIMIT_SCALAR
+                    )
+                })
+                .collect();
+            assert!(
+                write_cmds.is_empty(),
+                "foreign CPU config must never send SMU write commands, got: {:?}",
+                write_cmds
+            );
+
+            // Verify KV round-trip preserves Granite Ridge pm_version and cfg_cpu_model
+            let kv = snapshot_to_kv(&snap);
+            let parsed = parse_kv_to_snapshot(&kv).unwrap();
+            assert_eq!(parsed.config, expected);
+            assert_eq!(
+                parsed.pm_table.as_ref().map(|p| p.pm_version),
+                Some(crate::smu::PM_TABLE_VERSION_GRANITE_RIDGE_2CCD)
+            );
+        }
     }
 }

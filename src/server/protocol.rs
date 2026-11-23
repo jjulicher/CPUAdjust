@@ -90,7 +90,7 @@ pub fn snapshot_to_json(snap: &SystemSnapshot) -> String {
             info.mp1_if_version
         ));
     } else {
-        s.push_str("\"drv_version\":\"offline\",\"smu_version\":\"-\",\"codename\":20,\"mp1_if_version\":0,");
+        s.push_str("\"drv_version\":\"offline\",\"smu_version\":\"-\",\"codename\":0,\"mp1_if_version\":0,");
     }
     let pm_ver = snap.pm_table.as_ref().map(|p| p.pm_version).unwrap_or(0);
     s.push_str(&format!("\"pm_version\":\"0x{:08X}\",", pm_ver));
@@ -309,8 +309,9 @@ pub fn snapshot_to_json(snap: &SystemSnapshot) -> String {
         .collect::<Vec<_>>()
         .join(",");
     s.push_str(&format!(
-        "\"config\":{{\"path\":\"{}\",\"tctl_max_c\":{},\"ppt_limit_w\":{},\"tdc_limit_a\":{},\"edc_limit_a\":{},\"poll_interval_secs\":{},\"all_core_offset\":{},\"core_offsets\":[{}],\"sparse_core_offsets\":{{{}}},\"gfx_co_margin\":{},\"tdc_soc_limit_a\":{},\"edc_soc_limit_a\":{},\"pbo_scalar\":{},\"prochot_ramp_ms\":{},\"pstate_epp\":{},\"pstate_governor\":{},\"scaling_min_freq_mhz\":{},\"scaling_max_freq_mhz\":{},\"cpu_boost\":{},\"dynamic_epp\":{},\"igpu_dpm_level\":{}}},",
+        "\"config\":{{\"path\":\"{}\",\"cpu_model\":{},\"tctl_max_c\":{},\"ppt_limit_w\":{},\"tdc_limit_a\":{},\"edc_limit_a\":{},\"poll_interval_secs\":{},\"all_core_offset\":{},\"core_offsets\":[{}],\"sparse_core_offsets\":{{{}}},\"gfx_co_margin\":{},\"tdc_soc_limit_a\":{},\"edc_soc_limit_a\":{},\"pbo_scalar\":{},\"prochot_ramp_ms\":{},\"pstate_epp\":{},\"pstate_governor\":{},\"scaling_min_freq_mhz\":{},\"scaling_max_freq_mhz\":{},\"cpu_boost\":{},\"dynamic_epp\":{},\"igpu_dpm_level\":{}}},",
         json_escape(&snap.config_path.display().to_string()),
+        fmt_opt_str(snap.config.cpu_model.as_deref()),
         fmt_opt_u32(snap.config.tctl_max_c),
         fmt_opt_u32(snap.config.ppt_limit_w),
         fmt_opt_u32(snap.config.tdc_limit_a),
@@ -418,6 +419,7 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
         ));
     }
     if let Some(ref pm) = snap.pm_table {
+        out.push_str(&format!("pm_version={}\n", pm.pm_version));
         out.push_str(&format!(
             "pm_pkg={:.2}|{:.2}|{:.2}|{:.2}|{:.2}|{:.2}|{:.2}|{:.2}|{:.4}|{:.4}|{:.2}|{:.1}|{:.1}|{:.1}\n",
             pm.ppt_limit_w,
@@ -503,6 +505,12 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
         out.push_str(&format!("dimm={:.1}\n", d));
     }
     out.push_str(&format!("config_path={}\n", snap.config_path.display()));
+    if let Some(ref cpu_model) = snap.config.cpu_model {
+        out.push_str(&format!(
+            "cfg_cpu_model={}\n",
+            cpu_model.replace(['\n', '\r'], " ")
+        ));
+    }
     let offsets_csv = snap
         .config
         .core_offsets
@@ -584,7 +592,7 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
 /// Parses the compact `key=value` format back into a `SystemSnapshot` without reading `/sys`.
 pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
     let mut drv_loaded = false;
-    let mut cpu_name = "AMD Ryzen 7000 Series".to_string();
+    let mut cpu_name = "AMD Ryzen Series".to_string();
     let mut board_name = "AMD AM5 Platform".to_string();
     let mut from_daemon = true;
     let mut boot_baseline_co_available = false;
@@ -596,6 +604,7 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
     let mut apply_errors = Vec::new();
     let mut smu_info = None;
     let mut pm_table: Option<PmTableTelemetry> = None;
+    let mut pm_version_override: Option<u32> = None;
     let mut board = BoardTelemetry::default();
     let mut smu_adv_opt: Option<SmuAdvancedTelemetry> = None;
     let mut pstate_opt: Option<AmdPstateTelemetry> = None;
@@ -641,16 +650,22 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
                     smu_info = Some(SmuInfo {
                         drv_version: p[0].to_string(),
                         smu_version: p[1].to_string(),
-                        codename: p[2].parse().unwrap_or(20),
+                        codename: p[2].parse().unwrap_or(0),
                         mp1_if_version: p[3].parse().unwrap_or(0),
                     });
+                }
+            }
+            "pm_version" => {
+                pm_version_override = v.parse::<u32>().ok();
+                if let (Some(ref mut pm), Some(pv)) = (&mut pm_table, pm_version_override) {
+                    pm.pm_version = pv;
                 }
             }
             "pm_pkg" => {
                 let p: Vec<f32> = v.split('|').map(|s| s.parse::<f32>().unwrap_or(0.0)).collect();
                 if p.len() >= 14 {
                     pm_table = Some(PmTableTelemetry {
-                        pm_version: crate::smu::PM_TABLE_VERSION_RAPHAEL,
+                        pm_version: pm_version_override.unwrap_or(crate::smu::PM_TABLE_VERSION_RAPHAEL),
                         ppt_limit_w: p[0],
                         ppt_value_w: p[1],
                         tdc_limit_a: p[2],
@@ -762,6 +777,13 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
                 }
             }
             "config_path" => config_path = PathBuf::from(v),
+            "cfg_cpu_model" => {
+                config.cpu_model = if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                };
+            }
             "config" => {
                 let p: Vec<&str> = v.split('|').collect();
                 if p.len() >= 6 {
@@ -892,6 +914,9 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
 
     if cores.is_empty() {
         return Err("Empty cores list in KV response".to_string());
+    }
+    if let (Some(ref mut pm), Some(pv)) = (&mut pm_table, pm_version_override) {
+        pm.pm_version = pv;
     }
 
     let smu_adv = smu_adv_opt.unwrap_or_else(|| SmuAdvancedTelemetry {

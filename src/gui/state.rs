@@ -372,11 +372,40 @@ impl NativeGuiState {
         self.staged_max_freq_mhz = cfg.scaling_max_freq_mhz;
     }
 
+    pub fn per_core_co_supported(&self) -> bool {
+        !self.cpu_dir.exists()
+            || crate::smu::validate_per_core_co_topology_from(&self.cpu_dir).is_ok()
+    }
+
+    fn set_all_core_only_notice(&mut self) {
+        self.sticky_local_error = None;
+        self.status_banner =
+            "This CPU has partially fused CCDs (6C/CCD) — use the 'All Cores' Curve Optimizer control above (per-core CO requires 8 cores/CCD)."
+                .to_string();
+        self.status_is_err = false;
+    }
+
+    fn detected_cpu_model(&self) -> Option<String> {
+        let name = self.snap.cpu_name.trim();
+        if name.is_empty() || name == "AMD Ryzen Series" || name == "AMD Ryzen 7000 Series" {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+
     pub fn modify_config<F>(&mut self, description: &str, mutate: F) -> GuiEffect
     where
         F: FnOnce(&mut CpuAdjustConfig) -> Result<(), String>,
     {
-        match CpuAdjustConfig::update_file_detailed(&self.config_path, mutate) {
+        let detected_cpu = self.detected_cpu_model();
+        let cpu_dir = self.cpu_dir.clone();
+        match CpuAdjustConfig::update_file_detailed(&self.config_path, |cfg| {
+            if let Some(ref cpu) = detected_cpu {
+                CpuAdjustConfig::reset_if_foreign_cpu(cfg, cpu, &cpu_dir);
+            }
+            mutate(cfg)
+        }) {
             Ok(saved_cfg) => {
                 let mtime = file_mtime_ms(&self.config_path);
                 self.pre_save_daemon_mtime_ms = self.snap.config_mtime_ms;
@@ -559,6 +588,10 @@ impl NativeGuiState {
         let ratio = ((mouse_x - sx) as f32 / (sw.max(1) as f32)).clamp(0.0, 1.0);
         match action {
             UiAction::CoreSlider(idx) => {
+                if !self.per_core_co_supported() {
+                    self.set_all_core_only_notice();
+                    return;
+                }
                 let v = (-50.0 + ratio * 60.0).round() as i16;
                 if idx < self.staged_offsets.len() {
                     self.staged_offsets[idx] = Some(v.clamp(-50, 10));
@@ -630,12 +663,11 @@ impl NativeGuiState {
             }
             UiAction::PstateMinFreqSlider => {
                 let hw_min = self.snap.pstate.cpuinfo_min_freq_mhz.max(400);
-                let hw_max = self
-                    .snap
-                    .pstate
-                    .cpuinfo_max_freq_mhz
-                    .max(hw_min)
-                    .max(5535);
+                let hw_max = if self.snap.pstate.cpuinfo_max_freq_mhz > 0 {
+                    self.snap.pstate.cpuinfo_max_freq_mhz.max(hw_min)
+                } else {
+                    5500.max(hw_min)
+                };
                 let v = ((hw_min as f32 + ratio * (hw_max - hw_min) as f32) / 25.0).round() as u32
                     * 25;
                 let max_cap = self.staged_max_freq_mhz.unwrap_or(hw_max);
@@ -645,12 +677,11 @@ impl NativeGuiState {
             }
             UiAction::PstateMaxFreqSlider => {
                 let hw_min = self.snap.pstate.cpuinfo_min_freq_mhz.max(400);
-                let hw_max = self
-                    .snap
-                    .pstate
-                    .cpuinfo_max_freq_mhz
-                    .max(hw_min)
-                    .max(5535);
+                let hw_max = if self.snap.pstate.cpuinfo_max_freq_mhz > 0 {
+                    self.snap.pstate.cpuinfo_max_freq_mhz.max(hw_min)
+                } else {
+                    5500.max(hw_min)
+                };
                 let v = ((hw_min as f32 + ratio * (hw_max - hw_min) as f32) / 25.0).round() as u32
                     * 25;
                 let min_floor = self.staged_min_freq_mhz.unwrap_or(hw_min);
@@ -673,6 +704,10 @@ impl NativeGuiState {
         let Some(reg) = hit else {
             return GuiEffect::None;
         };
+        if matches!(reg.action, UiAction::CoreSlider(_)) && !self.per_core_co_supported() {
+            self.set_all_core_only_notice();
+            return GuiEffect::None;
+        }
         if matches!(
             reg.action,
             UiAction::CoreSlider(_)
@@ -733,6 +768,10 @@ impl NativeGuiState {
                 GuiEffect::None
             }
             UiAction::ToggleCoreCo(idx) => {
+                if !self.per_core_co_supported() {
+                    self.set_all_core_only_notice();
+                    return GuiEffect::None;
+                }
                 if idx < self.staged_offsets.len() {
                     if self.staged_offsets[idx].is_some() {
                         self.staged_offsets[idx] = None;
@@ -779,6 +818,10 @@ impl NativeGuiState {
                 GuiEffect::None
             }
             UiAction::StepCore(idx, delta) => {
+                if !self.per_core_co_supported() {
+                    self.set_all_core_only_notice();
+                    return GuiEffect::None;
+                }
                 if idx < self.staged_offsets.len() {
                     let cur = self
                         .staged_offsets[idx]
@@ -1169,11 +1212,19 @@ impl NativeGuiState {
             }
             UiAction::ApplyAndSave => self.commit_staged(),
             UiAction::Preset(preset_id) => {
+                if preset_id == "cppc_tiered" && !self.per_core_co_supported() {
+                    self.set_all_core_only_notice();
+                    return GuiEffect::None;
+                }
                 // Allow replacing a damaged/unparseable config via 'stock' after a confirm click (#17).
                 if preset_id == "stock" && self.pending_force_reset {
+                    let detected_cpu = self.detected_cpu_model();
                     return match CpuAdjustConfig::overwrite_file_forced(
                         &self.config_path,
-                        |_| Ok(()),
+                        |cfg| {
+                            cfg.cpu_model = detected_cpu.clone();
+                            Ok(())
+                        },
                     ) {
                         Ok(default_cfg) => {
                             let mtime = file_mtime_ms(&self.config_path);
@@ -1427,6 +1478,8 @@ impl NativeGuiState {
         if eff == GuiEffect::SavedConfig {
             self.dirty = DirtyFields::default();
             self.has_staged_edits = false;
+            let cfg = self.snap.config.clone();
+            self.sync_staged_from_config(&cfg);
         }
         eff
     }
@@ -1444,6 +1497,10 @@ impl NativeGuiState {
         };
         match reg.action {
             UiAction::CoreSlider(idx) | UiAction::StepCore(idx, _) | UiAction::ToggleCoreCo(idx) => {
+                if !self.per_core_co_supported() {
+                    self.set_all_core_only_notice();
+                    return false;
+                }
                 let Some(Some(cur)) = self.staged_offsets.get(idx).copied() else {
                     return false;
                 };
@@ -1545,12 +1602,11 @@ impl NativeGuiState {
                     return false;
                 };
                 let hw_min = self.snap.pstate.cpuinfo_min_freq_mhz.max(400) as i32;
-                let hw_max = self
-                    .snap
-                    .pstate
-                    .cpuinfo_max_freq_mhz
-                    .max(hw_min as u32)
-                    .max(5535) as i32;
+                let hw_max = if self.snap.pstate.cpuinfo_max_freq_mhz > 0 {
+                    self.snap.pstate.cpuinfo_max_freq_mhz.max(hw_min as u32) as i32
+                } else {
+                    5500i32.max(hw_min)
+                };
                 let max_cap = self.staged_max_freq_mhz.unwrap_or(hw_max as u32) as i32;
                 self.staged_min_freq_mhz =
                     Some(safe_clamp_i32(cur as i32 + delta * 50, hw_min, max_cap) as u32);
@@ -1563,12 +1619,11 @@ impl NativeGuiState {
                     return false;
                 };
                 let hw_min = self.snap.pstate.cpuinfo_min_freq_mhz.max(400) as i32;
-                let hw_max = self
-                    .snap
-                    .pstate
-                    .cpuinfo_max_freq_mhz
-                    .max(hw_min as u32)
-                    .max(5535) as i32;
+                let hw_max = if self.snap.pstate.cpuinfo_max_freq_mhz > 0 {
+                    self.snap.pstate.cpuinfo_max_freq_mhz.max(hw_min as u32) as i32
+                } else {
+                    5500i32.max(hw_min)
+                };
                 let min_floor = self.staged_min_freq_mhz.unwrap_or(hw_min as u32) as i32;
                 self.staged_max_freq_mhz =
                     Some(safe_clamp_i32(cur as i32 + delta * 50, min_floor, hw_max) as u32);

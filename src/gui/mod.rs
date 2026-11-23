@@ -1179,7 +1179,10 @@ mod tests {
             );
             assert!(!gui.pending_force_reset);
             let recovered = crate::config::CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
-            assert_eq!(recovered, crate::config::CpuAdjustConfig::default());
+            assert_eq!(
+                recovered,
+                crate::config::CpuAdjustConfig::default_for_cpu(&gui.snap.cpu_name)
+            );
         }
 
         // 7. Unsetting an individual core (`ToggleCoreCo`) works whether its value comes from:
@@ -1523,5 +1526,81 @@ core_7 = -23
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_gui_partially_fused_9900x_auto_resets_stale_7700x_and_guides_all_core_co() {
+        use crate::smu::test_support::populate_fake_sysfs_with_ccd_layout;
+        use crate::smu::CODENAME_GRANITERIDGE;
+
+        let root = unique_temp_dir("gui_9900x_2x6");
+        let smu = populate_fake_sysfs_with_ccd_layout(
+            &root,
+            &[&[0, 1, 2, 3, 4, 5], &[8, 9, 10, 11, 12, 13]],
+            true,
+            CODENAME_GRANITERIDGE,
+        );
+        let cfg_path = root.join("config.toml");
+
+        // Stale legacy 8-core 7700X config still on disk (e.g. before daemon reset persisted)
+        let mut stale_7700x = crate::config::CpuAdjustConfig::default();
+        stale_7700x.tctl_max_c = Some(87);
+        stale_7700x.ppt_limit_w = Some(130);
+        stale_7700x.core_offsets = vec![-15, -21, -20, -21, -12, -21, -12, -16];
+        stale_7700x.save_to_path(&cfg_path).unwrap();
+
+        let mut st = crate::server::DaemonSharedState::new(
+            smu,
+            cfg_path.clone(),
+            crate::config::CpuAdjustConfig::default(),
+        );
+        let snap = st.collect_snapshot(true);
+        assert_eq!(snap.cores.len(), 12);
+        assert_eq!(snap.cpu_name, "AMD Ryzen 9 9900X 12-Core Processor");
+
+        let mut gui = NativeGuiState::from_snapshot_with_paths(
+            snap,
+            cfg_path.clone(),
+            root.join("sys/devices/system/cpu"),
+        );
+        assert!(!gui.per_core_co_supported());
+
+        // Per-core controls and CPPC Tiered must not stage invalid per-core edits on 6C/CCD
+        assert_eq!(gui.trigger_action(UiAction::StepCore(0, -5)), GuiEffect::None);
+        assert!(!gui.has_staged_edits);
+        assert!(!gui.status_is_err);
+        assert!(gui.status_banner.contains("All Cores"), "got: {}", gui.status_banner);
+
+        assert_eq!(
+            gui.trigger_action(UiAction::ToggleCoreCo(0)),
+            GuiEffect::None
+        );
+        assert!(!gui.has_staged_edits);
+
+        assert_eq!(
+            gui.trigger_action(UiAction::Preset("cppc_tiered")),
+            GuiEffect::None
+        );
+        assert!(gui.status_banner.contains("All Cores"), "got: {}", gui.status_banner);
+
+        let mut fb = Framebuffer::new(BASE_WIN_W, BASE_WIN_H);
+        gui.render(&mut fb);
+        assert_valid_non_overlapping_regions(&gui.regions, BASE_WIN_W, BASE_WIN_H);
+
+        // Adjusting All-Core CO and saving must auto-reset the stale 7700X config and save cleanly
+        assert_eq!(gui.trigger_action(UiAction::StepAllCores(-10)), GuiEffect::None);
+        assert!(gui.has_staged_edits);
+        assert_eq!(gui.commit_staged(), GuiEffect::SavedConfig);
+
+        let saved = crate::config::CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(
+            saved.cpu_model.as_deref(),
+            Some("AMD Ryzen 9 9900X 12-Core Processor")
+        );
+        assert_eq!(saved.all_core_offset, Some(-10));
+        assert!(saved.core_offsets.is_empty());
+        assert!(saved.sparse_core_offsets.is_empty());
+        assert_eq!(saved.tctl_max_c, None);
+        assert_eq!(saved.ppt_limit_w, None);
     }
 }

@@ -69,11 +69,18 @@ impl NativeGuiState {
         }
 
         let title_max_w = (cur_lx - (x + sc(16)) - sc(8)).max(sc(140));
+        let chart_title = match &self.snap.pm_table {
+            Some(pm) => format!(
+                "Real-Time Telemetry History (SMU PM Table 0x{:08X})",
+                pm.pm_version
+            ),
+            None => "Real-Time Telemetry History (SMU PM Table)".to_string(),
+        };
         fb.draw_text_fit(
             x + sc(16),
             y + sc(8),
             title_max_w,
-            "Real-Time Telemetry History (SMU PM Table 0x540104)",
+            &chart_title,
             COL_TEXT_MAIN,
             fpx(14.5).min((18.5 * s).max(11.0) as f64),
             min_fpx,
@@ -161,6 +168,9 @@ impl NativeGuiState {
 
         fb.draw_card_thick(x, y, w, h, COL_BG_CARD, COL_BORDER, bdr);
 
+        let per_core_ok = self.per_core_co_supported();
+        let cppc_col = if per_core_ok { COL_GOLD } else { COL_BORDER };
+        let cppc_tcol = if per_core_ok { COL_GOLD } else { COL_TEXT_MUTED };
         self.draw_button_scaled(
             fb,
             x + w - sc(258),
@@ -170,8 +180,8 @@ impl NativeGuiState {
             "CPPC Tiered",
             fpx(13.0).min(row_cap(18.0)),
             COL_BG_CARD_ALT,
-            COL_GOLD,
-            COL_GOLD,
+            cppc_col,
+            cppc_tcol,
             s,
             UiAction::Preset("cppc_tiered"),
         );
@@ -269,11 +279,19 @@ impl NativeGuiState {
 
         let num_cores = self.snap.cores.len().max(1);
         let hdr_max_w = (ac_lbl_x - (x + sc(16)) - sc(12)).max(sc(120));
+        let co_hdr = if per_core_ok {
+            format!("Per-Core PBO Curve Optimizer ({}C, -50 .. +10)", num_cores)
+        } else {
+            format!(
+                "All-Core PBO Curve Optimizer ({}C — 6C/CCD: Use All Cores)",
+                num_cores
+            )
+        };
         fb.draw_text_fit(
             x + sc(16),
             y + sc(9),
             hdr_max_w,
-            &format!("Per-Core PBO Curve Optimizer ({}C, -50 .. +10)", num_cores),
+            &co_hdr,
             COL_TEXT_MAIN,
             fpx(15.0).min(row_cap(19.5)),
             min_fpx,
@@ -290,6 +308,28 @@ impl NativeGuiState {
         let card_w = (w - 2 * pad_x - (cols - 1) * col_gap) / cols;
         let card_h = ((h - sc(44) - (rows - 1) * row_gap) / rows).max(sc(36));
 
+        let mut unique_ranks: Vec<u32> = self
+            .snap
+            .cores
+            .iter()
+            .map(|c| c.cppc_ranking)
+            .filter(|&r| r > 0)
+            .collect();
+        unique_ranks.sort_unstable_by(|a, b| b.cmp(a));
+        unique_ranks.dedup();
+        let (gold_rank, silver_rank) = if unique_ranks.len() >= 2 {
+            (
+                Some(unique_ranks[0]),
+                if unique_ranks.len() >= 3 {
+                    Some(unique_ranks[1])
+                } else {
+                    None
+                },
+            )
+        } else {
+            (None, None)
+        };
+
         let cores_clone = self.snap.cores.clone();
         for c in &cores_clone {
             let idx = c.core_id;
@@ -298,8 +338,8 @@ impl NativeGuiState {
             let cx = x + pad_x + col * (card_w + col_gap);
             let cy = y + sc(38) + row * (card_h + row_gap);
 
-            let is_gold = c.cppc_ranking >= 196;
-            let is_silver = c.cppc_ranking >= 190 && c.cppc_ranking < 196;
+            let is_gold = c.cppc_ranking > 0 && Some(c.cppc_ranking) == gold_rank;
+            let is_silver = c.cppc_ranking > 0 && Some(c.cppc_ranking) == silver_rank;
             let staged_opt = self.staged_offsets.get(idx).copied().flatten();
             let slider_val = staged_opt.unwrap_or(0);
             let live_differs = Self::core_live_differs_from_effective(c.live_co_opt, staged_opt);

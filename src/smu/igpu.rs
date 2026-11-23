@@ -77,14 +77,14 @@ const IGPU_SETUP_STEPS: &[(&str, &str)] = &[
         "Ensure /proc/cmdline does NOT contain 'nomodeset' or 'modprobe.blacklist=amdgpu'.",
     ),
     (
-        "4. Verify RDNA2 Raphael iGPU DPM Clock Table",
+        "4. Verify RDNA2 AM5 iGPU DPM Clock Table",
         "cat /sys/class/drm/card1/device/pp_dpm_sclk\ncat /sys/class/drm/card1/device/power_dpm_force_performance_level",
     ),
 ];
 
 impl HardwareSubsystem for IgpuTelemetry {
     fn subsystem_name(&self) -> &'static str {
-        "AMD Raphael RDNA2 Integrated GPU (DPM)"
+        "AMD AM5 RDNA2 Integrated GPU (DPM)"
     }
 
     fn driver_or_module_name(&self) -> &'static str {
@@ -235,7 +235,7 @@ pub fn set_igpu_dpm_level_at(drm_root: &Path, level: &str) -> Result<(), String>
     }
     let Some((_, dev_dir)) = find_amd_igpu_drm_device_at(drm_root) else {
         return Err(format!(
-            "AMD Raphael iGPU DRM device with power_dpm_force_performance_level not found under {}",
+            "AMD Integrated GPU DRM device with power_dpm_force_performance_level not found under {}",
             drm_root.display()
         ));
     };

@@ -249,7 +249,7 @@ pub fn detect_cpu_model_name_from(cpuinfo_path: &Path, num_cores: usize) -> Stri
             }
         }
     }
-    format!("AMD Ryzen 7000 Series ({}C)", num_cores)
+    format!("AMD Ryzen ({}C)", num_cores)
 }
 
 /// Detects the motherboard vendor and model from a DMI sysfs directory.

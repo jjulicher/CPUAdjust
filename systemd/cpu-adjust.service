@@ -1,5 +1,5 @@
 [Unit]
-Description=CPUAdjust — AMD Ryzen 7000 SMU Curve Optimizer & Thermal Startup Daemon
+Description=CPUAdjust — AMD Ryzen SMU Curve Optimizer & Thermal Startup Daemon
 After=local-fs.target systemd-modules-load.service
 Before=multi-user.target
 
@@ -16,7 +16,7 @@ SuccessExitStatus=75
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadOnlyPaths=-/etc/cpu-adjust
+ReadWritePaths=-/etc/cpu-adjust
 RuntimeDirectory=cpu-adjust
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes

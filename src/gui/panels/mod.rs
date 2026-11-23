@@ -110,7 +110,7 @@ impl NativeGuiState {
             (ActiveTab::LimitsAndPresets, "2. Limits & Presets"),
             (ActiveTab::AmdPstate, "3. AMD P-State & CPPC"),
             (ActiveTab::SmuAdvanced, "4. SMU Advanced & SoC"),
-            (ActiveTab::IgpuDpm, "5. Raphael iGPU (DPM)"),
+            (ActiveTab::IgpuDpm, "5. Integrated GPU (DPM)"),
         ];
         for (idx, (t, label)) in tabs.iter().enumerate() {
             let ty = sc(98) + (idx as i32) * sc(34);
@@ -272,7 +272,7 @@ impl NativeGuiState {
         ];
         if let Some(igpu_t) = self.snap.board.igpu_temp_c {
             tree_rows.push((
-                "Raphael iGPU".to_string(),
+                "AMD iGPU".to_string(),
                 format!("{:.0} °C", igpu_t),
                 COL_TEXT_MAIN,
             ));
@@ -454,7 +454,14 @@ impl NativeGuiState {
         };
 
         let num_cores = self.snap.cores.len().max(1);
-        let cpu_title = format!("{} (Raphael)", self.snap.cpu_name);
+        let cpu_title = match &self.snap.smu_info {
+            Some(info) => format!(
+                "{} ({})",
+                self.snap.cpu_name,
+                crate::smu::codename_display_name(info.codename)
+            ),
+            None => self.snap.cpu_name.clone(),
+        };
         let board_sub = format!(
             "{}  •  {}C/{}T  •  {}",
             self.snap.board_name,

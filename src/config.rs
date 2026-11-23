@@ -315,6 +315,8 @@ pub const VALID_IGPU_DPM_LEVELS: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuAdjustConfig {
+    /// Detected CPU model string from `/proc/cpuinfo` that this config targets; triggers auto-reset on CPU change.
+    pub cpu_model: Option<String>,
     /// Target maximum temperature limit (`TctlMax`) in °C (e.g., `Some(90)`). `None` leaves firmware default untouched.
     pub tctl_max_c: Option<u32>,
     /// Optional Package Power Tracking (PPT) limit in Watts. `None` leaves firmware default untouched.
@@ -361,6 +363,7 @@ impl Default for CpuAdjustConfig {
     /// Pure no-op default configuration: touches no hardware limits, no CO offsets, and no sysfs tunables.
     fn default() -> Self {
         Self {
+            cpu_model: None,
             tctl_max_c: None,
             ppt_limit_w: None,
             tdc_limit_a: None,
@@ -544,6 +547,37 @@ pub fn derive_cppc_tiered_offsets(rankings: &[u32]) -> Result<Vec<i16>, String> 
 }
 
 impl CpuAdjustConfig {
+    /// Returns a pure no-op default configuration stamped with `cpu_model`.
+    pub fn default_for_cpu(cpu_model: &str) -> Self {
+        Self {
+            cpu_model: Some(cpu_model.to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// Resets `cfg` to `CpuAdjustConfig::default_for_cpu(current_cpu)` if `cfg` belongs to a different CPU
+    /// (`cpu_model` mismatch, or legacy `cpu_model == None` whose CO topology is incompatible with `cpu_dir`).
+    /// Otherwise stamps `cfg.cpu_model = Some(current_cpu.to_string())`.
+    pub fn reset_if_foreign_cpu(
+        cfg: &mut CpuAdjustConfig,
+        current_cpu: &str,
+        cpu_dir: &Path,
+    ) -> bool {
+        if let Some(ref saved) = cfg.cpu_model {
+            if saved != current_cpu {
+                *cfg = CpuAdjustConfig::default_for_cpu(current_cpu);
+                return true;
+            }
+            return false;
+        }
+        if cpu_dir.exists() && crate::smu::validate_config_topology(cfg, cpu_dir).is_err() {
+            *cfg = CpuAdjustConfig::default_for_cpu(current_cpu);
+            return true;
+        }
+        cfg.cpu_model = Some(current_cpu.to_string());
+        false
+    }
+
     /// Returns the effective configured Curve Optimizer offset for `core_id`, or `None` if
     /// `core_id` is untouched (BIOS default).
     /// Precedence: `sparse_core_offsets[core_id]` > `core_offsets[core_id]` > `all_core_offset`.
@@ -662,6 +696,11 @@ impl CpuAdjustConfig {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
+        if let Some(ref m) = self.cpu_model {
+            if m.len() > 128 || m.chars().any(|c| c.is_control()) {
+                errors.push("cpu_model is invalid (max 128 non-control chars)".to_string());
+            }
+        }
         if let Some(v) = self.tctl_max_c {
             if !(45..=95).contains(&v) {
                 errors.push("tctl_max_c is out of allowed range (45..=95 °C)".to_string());
@@ -832,6 +871,9 @@ impl CpuAdjustConfig {
             }
 
             match key {
+                "cpu_model" => {
+                    cfg.cpu_model = parse_optional_string(key, line_num, val)?;
+                }
                 "tctl_max_c" => {
                     cfg.tctl_max_c = parse_optional_u32(key, line_num, val)?;
                 }
@@ -1012,8 +1054,13 @@ impl CpuAdjustConfig {
     /// Preserves `None` fields as comments so they round-trip as `None`.
     pub fn to_toml_string(&self) -> String {
         let mut out = String::new();
-        out.push_str("# CPUAdjust Configuration — AMD Ryzen 7000 (Raphael)\n");
+        out.push_str("# CPUAdjust Configuration — AMD Ryzen (AM5)\n");
         out.push_str("# Monitored and applied automatically by cpu-adjust.service\n\n");
+        out.push_str("[cpu]\n");
+        match &self.cpu_model {
+            Some(m) => out.push_str(&format!("cpu_model = \"{}\"\n\n", m)),
+            None => out.push_str("# cpu_model = \"\"\n\n"),
+        }
         out.push_str("[limits]\n");
         match self.tctl_max_c {
             Some(t) => out.push_str(&format!("tctl_max_c = {}\n", t)),
@@ -2012,6 +2059,7 @@ mod tests {
     fn test_none_roundtrip_for_every_optional_field() {
         // Start with all fields populated, then test clearing each optional field one by one
         let mut full = CpuAdjustConfig {
+            cpu_model: Some("AMD Ryzen 7 7700X 8-Core Processor".to_string()),
             tctl_max_c: Some(88),
             ppt_limit_w: Some(120),
             tdc_limit_a: Some(95),
@@ -2051,6 +2099,7 @@ mod tests {
             }};
         }
 
+        check_none_roundtrip!(cpu_model);
         check_none_roundtrip!(tctl_max_c);
         check_none_roundtrip!(ppt_limit_w);
         check_none_roundtrip!(tdc_limit_a);
@@ -2390,7 +2439,66 @@ core_3 = -30
         cfg.apply_preset_for_cores("stock", 8).unwrap();
         assert_eq!(cfg, CpuAdjustConfig::default());
 
+        // 'stock' preset must preserve cpu_model while clearing all managed tunables
+        let mut stamped = CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
+        stamped.tctl_max_c = Some(87);
+        stamped.all_core_offset = Some(-15);
+        stamped.ppt_limit_w = Some(130);
+        stamped.apply_preset_for_cores("stock", 12).unwrap();
+        assert_eq!(
+            stamped,
+            CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor")
+        );
+
+        let serialized_stamped = stamped.to_toml_string();
+        assert!(serialized_stamped.contains("cpu_model = \"AMD Ryzen 9 9900X 12-Core Processor\""));
+        let reparsed_stamped = CpuAdjustConfig::parse_toml(&serialized_stamped).unwrap();
+        assert_eq!(reparsed_stamped, stamped);
+
         assert!(cfg.apply_preset("invalid_preset").is_err());
+
+        // reset_if_foreign_cpu resets mismatched cpu_model and incompatible legacy configs,
+        // while preserving compatible legacy configs and stamping cpu_model.
+        let root_2x6 = crate::smu::test_support::unique_temp_dir("cfg_reset_foreign");
+        let smu_2x6 = crate::smu::test_support::populate_fake_sysfs_with_ccd_layout(
+            &root_2x6,
+            &[&[0, 1, 2, 3, 4, 5], &[8, 9, 10, 11, 12, 13]],
+            true,
+            crate::smu::CODENAME_GRANITERIDGE,
+        );
+        let cpu_9900x = "AMD Ryzen 9 9900X 12-Core Processor";
+
+        let mut mismatch = CpuAdjustConfig::default_for_cpu("AMD Ryzen 7 7700X 8-Core Processor");
+        mismatch.tctl_max_c = Some(87);
+        mismatch.all_core_offset = Some(-15);
+        assert!(CpuAdjustConfig::reset_if_foreign_cpu(
+            &mut mismatch,
+            cpu_9900x,
+            &smu_2x6.cpu_dir
+        ));
+        assert_eq!(mismatch, CpuAdjustConfig::default_for_cpu(cpu_9900x));
+
+        let mut legacy_incompat = CpuAdjustConfig::default();
+        legacy_incompat.tctl_max_c = Some(87);
+        legacy_incompat.core_offsets = vec![-15, -21, -20, -21, -12, -21, -12, -16];
+        assert!(CpuAdjustConfig::reset_if_foreign_cpu(
+            &mut legacy_incompat,
+            cpu_9900x,
+            &smu_2x6.cpu_dir
+        ));
+        assert_eq!(legacy_incompat, CpuAdjustConfig::default_for_cpu(cpu_9900x));
+
+        let mut legacy_compat = CpuAdjustConfig::default();
+        legacy_compat.tctl_max_c = Some(88);
+        legacy_compat.all_core_offset = Some(-10);
+        assert!(!CpuAdjustConfig::reset_if_foreign_cpu(
+            &mut legacy_compat,
+            cpu_9900x,
+            &smu_2x6.cpu_dir
+        ));
+        assert_eq!(legacy_compat.cpu_model.as_deref(), Some(cpu_9900x));
+        assert_eq!(legacy_compat.tctl_max_c, Some(88));
+        assert_eq!(legacy_compat.all_core_offset, Some(-10));
     }
 
     #[test]

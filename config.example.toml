@@ -1,6 +1,10 @@
-# CPUAdjust Configuration (AMD Ryzen 7000 Raphael)
+# CPUAdjust Configuration (AMD Ryzen AM5 — Raphael & Granite Ridge)
 # Unset / commented-out keys leave firmware (BIOS) defaults untouched.
 # Range for core_offsets: -50 (max undervolt) to +10 (overvolt)
+
+# Target CPU identity (automatically populated and checked for CPU swaps)
+# [cpu]
+# cpu_model = ""
 
 # Monitoring / verification interval in seconds for daemon mode
 poll_interval_secs = 60

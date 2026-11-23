@@ -67,7 +67,7 @@ impl NativeGuiState {
         );
 
         let hdr = format!(
-            "AMD Raphael RDNA2 Integrated GPU DPM Controls (DRM {}  •  PCI {})",
+            "AMD Integrated GPU DPM Controls (DRM {}  •  PCI {})",
             self.snap.igpu.card_name, self.snap.igpu.pci_id
         );
         fb.draw_text_fit(

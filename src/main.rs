@@ -22,7 +22,7 @@ use smu::{
 fn print_usage() {
     println!(
         "\
-cpu-adjust — AMD Ryzen 7000 (Raphael) SMU Curve Optimizer, P-State, iGPU & Thermal Control
+cpu-adjust — AMD Ryzen (AM5) SMU Curve Optimizer, P-State, iGPU & Thermal Control
 
 USAGE:
     cpu-adjust [--config <path>] <COMMAND> [ARGS]
@@ -46,8 +46,8 @@ COMMANDS:
     set-cores <c0,c1,...>       Set all cores' CO margins (comma-separated) in config.toml
     set-temp <temp_c>           Set TctlMax thermal limit in °C (45..95, e.g. 90) in config.toml
     set-epp <profile>           Set AMD P-State EPP (performance, balance_performance, balance_power, power)
-    set-igpu-dpm <level>        Set Raphael iGPU DPM level (auto, low, high, profile_standard, profile_peak)
-    set-gfx-co <margin>         Set Raphael iGPU Curve Optimizer offset (-30..10) in config.toml
+    set-igpu-dpm <level>        Set AMD iGPU DPM level (auto, low, high, profile_standard, profile_peak)
+    set-gfx-co <margin>         Set AMD iGPU Curve Optimizer offset (-30..10) in config.toml
     set-soc-limits <tdc> <edc>  Set SoC TDC (10..80 A) and EDC (15..120 A) current limits in config.toml
     set-scalar <1..10>          Set PBO FIT Scalar (1x..10x) in config.toml
     daemon                      Run root daemon: watch config.toml, apply to SMU, and serve read-only loopback status
@@ -279,7 +279,12 @@ fn modify_and_save_config<F>(
 where
     F: FnOnce(&mut CpuAdjustConfig) -> Result<(), String>,
 {
-    let saved_cfg = CpuAdjustConfig::update_file(config_path, mutate)?;
+    let cpu_model = smu.cpu_model_name();
+    let cpu_dir = smu.cpu_dir.clone();
+    let saved_cfg = CpuAdjustConfig::update_file(config_path, |cfg| {
+        CpuAdjustConfig::reset_if_foreign_cpu(cfg, &cpu_model, &cpu_dir);
+        mutate(cfg)
+    })?;
     finish_config_save(smu, config_path, &saved_cfg, description)
 }
 
@@ -341,7 +346,7 @@ fn cmd_status(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
     );
     if snap.igpu.active {
         println!(
-            "Raphael iGPU   : {} (DPM: {}, SCLK: {} MHz, Temp: {:.1}°C)",
+            "AMD iGPU       : {} (DPM: {}, SCLK: {} MHz, Temp: {:.1}°C)",
             snap.igpu.card_name,
             snap.igpu.dpm_level,
             snap.igpu.sclk_mhz.unwrap_or(0),
@@ -507,66 +512,70 @@ fn cmd_daemon(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
         eprintln!("[cpu-adjust] Warning: {}", e);
     }
 
-    let (initial_cfg, initial_mtime, initial_config_error) = match std::fs::symlink_metadata(config_path) {
-        Ok(meta) if !meta.file_type().is_file() => {
-            let msg = format!(
-                "Refusing to read config {}: not a regular file",
-                config_path.display()
-            );
-            eprintln!("[cpu-adjust] {}", msg);
-            (CpuAdjustConfig::default(), None, Some(msg))
-        }
-        Ok(_) => match CpuAdjustConfig::load_from_path_for_daemon(config_path) {
-            Ok((cfg, warnings, fd_mtime)) => {
-                for w in &warnings {
-                    eprintln!("Config warning ({}): {}", config_path.display(), w);
-                }
-                if let Err(topo_err) = validate_config_topology(&cfg, &smu.cpu_dir) {
-                    eprintln!(
-                        "[cpu-adjust] Topology validation error in {}: {}",
-                        config_path.display(),
-                        topo_err
-                    );
-                    (CpuAdjustConfig::default(), fd_mtime, Some(topo_err))
-                } else {
-                    (cfg, fd_mtime, None)
-                }
-            }
-            Err(ConfigLoadError::Transient(msg)) => {
-                // Transient read/empty error at startup: do not consume mtime and do not set config_parse_error
-                // so the background apply worker retries on the next 1s tick (#1, #16, #22).
-                eprintln!("[cpu-adjust] Transient config read warning at startup: {}", msg);
-                (CpuAdjustConfig::default(), None, None)
-            }
-            Err(ConfigLoadError::InvalidFile(e) | ConfigLoadError::ParseOrValidate(e)) => {
-                let msg = format!("Invalid config {}: {}", config_path.display(), e);
-                eprintln!(
-                    "[cpu-adjust] {} — keeping daemon alive without applying invalid values",
-                    msg
+    let (initial_cfg, initial_mtime, initial_config_error, initial_cpu_reset_notice) =
+        match std::fs::symlink_metadata(config_path) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                let msg = format!(
+                    "Refusing to read config {}: not a regular file",
+                    config_path.display()
                 );
-                (
-                    CpuAdjustConfig::default(),
-                    server::file_mtime(config_path),
-                    Some(msg),
-                )
+                eprintln!("[cpu-adjust] {}", msg);
+                (CpuAdjustConfig::default(), None, Some(msg), None)
             }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            println!(
-                "[cpu-adjust] Config file {} not found; starting with no-op default configuration.",
-                config_path.display()
-            );
-            (CpuAdjustConfig::default(), None, None)
-        }
-        Err(e) => {
-            eprintln!(
-                "[cpu-adjust] Transient error inspecting {} at startup: {}",
-                config_path.display(),
-                e.kind()
-            );
-            (CpuAdjustConfig::default(), None, None)
-        }
-    };
+            Ok(_) => match CpuAdjustConfig::load_from_path_for_daemon(config_path) {
+                Ok((cfg, warnings, fd_mtime)) => {
+                    for w in &warnings {
+                        eprintln!("Config warning ({}): {}", config_path.display(), w);
+                    }
+                    let outcome = server::reconcile_config_for_cpu(smu, config_path, cfg);
+                    let effective_mtime = outcome.mtime.or(fd_mtime);
+                    if let Err(topo_err) = validate_config_topology(&outcome.config, &smu.cpu_dir) {
+                        eprintln!(
+                            "[cpu-adjust] Topology validation error in {}: {}",
+                            config_path.display(),
+                            topo_err
+                        );
+                        (CpuAdjustConfig::default(), effective_mtime, Some(topo_err), None)
+                    } else {
+                        (outcome.config, effective_mtime, None, outcome.notice)
+                    }
+                }
+                Err(ConfigLoadError::Transient(msg)) => {
+                    // Transient read/empty error at startup: do not consume mtime and do not set config_parse_error
+                    // so the background apply worker retries on the next 1s tick (#1, #16, #22).
+                    eprintln!("[cpu-adjust] Transient config read warning at startup: {}", msg);
+                    (CpuAdjustConfig::default(), None, None, None)
+                }
+                Err(ConfigLoadError::InvalidFile(e) | ConfigLoadError::ParseOrValidate(e)) => {
+                    let msg = format!("Invalid config {}: {}", config_path.display(), e);
+                    eprintln!(
+                        "[cpu-adjust] {} — keeping daemon alive without applying invalid values",
+                        msg
+                    );
+                    (
+                        CpuAdjustConfig::default(),
+                        server::file_mtime(config_path),
+                        Some(msg),
+                        None,
+                    )
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                println!(
+                    "[cpu-adjust] Config file {} not found; starting with no-op default configuration.",
+                    config_path.display()
+                );
+                (CpuAdjustConfig::default(), None, None, None)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[cpu-adjust] Transient error inspecting {} at startup: {}",
+                    config_path.display(),
+                    e.kind()
+                );
+                (CpuAdjustConfig::default(), None, None, None)
+            }
+        };
 
     let service_handle = start_daemon_background_services(
         &listen_addr,
@@ -576,6 +585,14 @@ fn cmd_daemon(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
         initial_mtime,
         initial_config_error,
     )?;
+
+    if let Some(notice) = initial_cpu_reset_notice {
+        let mut st = service_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.apply_errors.contains(&notice) {
+            st.apply_errors.insert(0, notice);
+        }
+        st.cached_snapshot = None;
+    }
 
     let poll_secs = initial_cfg.poll_interval_secs.clamp(5, 86_400);
     println!(
@@ -692,7 +709,9 @@ fn run() -> Result<(), String> {
                 // to replace a damaged/unparseable or 0-byte config file under LOCK_EX.
                 let cpu_dir = smu.cpu_dir.clone();
                 let preset_ref = preset_name.clone();
+                let cpu_model = smu.cpu_model_name();
                 let cfg = CpuAdjustConfig::overwrite_file_forced(&config_path, |c| {
+                    c.cpu_model = Some(cpu_model);
                     desc = c.apply_preset_from_sysfs(&preset_ref, &cpu_dir)?.to_string();
                     validate_config_topology(c, &cpu_dir)?;
                     Ok(())
@@ -776,8 +795,7 @@ fn run() -> Result<(), String> {
                     config_path.display()
                 ));
             }
-            let cfg = CpuAdjustConfig::load_from_path(&config_path)?;
-            validate_config_topology(&cfg, &smu.cpu_dir)?;
+            let raw_cfg = CpuAdjustConfig::load_from_path(&config_path)?;
 
             // Design Decision 3 (#7, #24, #39) & Round 5 Fix 3 (#3): only direct-apply as root if no daemon holds daemon.lock.
             let _direct_lock = match smu.acquire_direct_apply_lock() {
@@ -815,6 +833,15 @@ fn run() -> Result<(), String> {
                 }
             };
 
+            let outcome = server::reconcile_config_for_cpu(&smu, &config_path, raw_cfg);
+            if outcome.was_reset {
+                if let Some(ref notice) = outcome.notice {
+                    println!("[cpu-adjust] {}", notice);
+                }
+            }
+            let cfg = outcome.config;
+            validate_config_topology(&cfg, &smu.cpu_dir)?;
+
             let res = apply_config(&smu, &cfg);
             if res.is_ok() {
                 if res.warnings.is_empty() {
@@ -847,7 +874,10 @@ fn run() -> Result<(), String> {
             let live_offsets = verified.get_all_core_co_margins()?;
             // Design Decision 3 (#42): root `save` writes live CO margins to config.toml and NEVER
             // re-applies other config fields to hardware as a side effect.
+            let cpu_model = smu.cpu_model_name();
+            let cpu_dir = smu.cpu_dir.clone();
             CpuAdjustConfig::update_file(&config_path, |cfg| {
+                CpuAdjustConfig::reset_if_foreign_cpu(cfg, &cpu_model, &cpu_dir);
                 cfg.all_core_offset = None;
                 cfg.sparse_core_offsets.clear();
                 cfg.core_offsets = live_offsets.clone();
@@ -1002,7 +1032,7 @@ fn run() -> Result<(), String> {
             modify_and_save_config(
                 &smu,
                 &config_path,
-                &format!("Raphael iGPU DPM level '{}'", level),
+                &format!("AMD iGPU DPM level '{}'", level),
                 |cfg| {
                     cfg.igpu_dpm_level = Some(level.clone());
                     Ok(())
@@ -1018,7 +1048,7 @@ fn run() -> Result<(), String> {
             modify_and_save_config(
                 &smu,
                 &config_path,
-                &format!("Raphael iGPU CO {:+}", margin),
+                &format!("AMD iGPU CO {:+}", margin),
                 |cfg| {
                     cfg.gfx_co_margin = Some(margin);
                     Ok(())

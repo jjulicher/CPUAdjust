@@ -23,6 +23,8 @@ pub use igpu::{
 pub use pm_table::{
     parse_pm_table_bytes, PmTableTelemetry, SmuAdvancedTelemetry, PM_TABLE_VERSION_RAPHAEL,
 };
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use pm_table::{PM_TABLE_VERSION_GRANITE_RIDGE_1CCD, PM_TABLE_VERSION_GRANITE_RIDGE_2CCD};
 pub use pstate::{
     read_amd_pstate_telemetry_from, set_amd_pstate_boost_at, set_amd_pstate_dynamic_epp_at,
     set_amd_pstate_epp_at, set_amd_pstate_freq_limits_mhz_at, set_amd_pstate_governor_at,
@@ -41,9 +43,25 @@ pub const DEFAULT_BOOT_BASELINE_PATH: &str = "/run/cpu-adjust/boot_baseline";
 pub const DEFAULT_HW_TOUCHED_PATH: &str = "/run/cpu-adjust/hw_touched";
 pub const EXPECTED_DRV_VERSION: &str = "0.1.7";
 pub const CODENAME_RAPHAEL: u32 = 20;
+pub const CODENAME_GRANITERIDGE: u32 = 23;
 pub const ZEN4_CPU_FAMILY: u32 = 25;
+pub const ZEN5_CPU_FAMILY: u32 = 26;
 pub const MAX_RYZEN_CORES: usize = 16;
 pub const DEFAULT_TCTL_MAX_C: u32 = 95;
+
+/// Returns a human-readable AMD codename label for the `ryzen_smu` numeric `codename` ID.
+pub fn codename_display_name(codename: u32) -> &'static str {
+    match codename {
+        4 => "Matisse",
+        12 => "Vermeer",
+        20 => "Raphael",
+        21 => "Phoenix",
+        22 => "Strix Point",
+        23 => "Granite Ridge",
+        24 => "Hawk Point",
+        _ => "Unknown",
+    }
+}
 
 static SMU_CMD_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -1019,12 +1037,17 @@ impl RyzenSmu {
             .parse()
             .map_err(|e| format!("Invalid codename '{}': {}", codename_str, e))?;
 
-        if codename != CODENAME_RAPHAEL {
-            return Err(format!(
-                "Safety gate: expected CPU codename {} (Raphael), found {}",
-                CODENAME_RAPHAEL, codename
-            ));
-        }
+        let expected_family = match codename {
+            CODENAME_RAPHAEL => ZEN4_CPU_FAMILY,
+            CODENAME_GRANITERIDGE => ZEN5_CPU_FAMILY,
+            _ => {
+                return Err(format!(
+                    "Safety gate: unsupported CPU codename {} ({}); supported: Raphael (20), Granite Ridge (23)",
+                    codename,
+                    codename_display_name(codename)
+                ));
+            }
+        };
 
         if let Ok(cpuinfo) = fs::read_to_string(&self.cpuinfo_path) {
             for line in cpuinfo.lines() {
@@ -1033,10 +1056,13 @@ impl RyzenSmu {
                         let fam: u32 = v.trim().parse().map_err(|e| {
                             format!("Invalid cpu family '{}' in {}: {}", v.trim(), self.cpuinfo_path.display(), e)
                         })?;
-                        if fam != ZEN4_CPU_FAMILY {
+                        if fam != expected_family {
                             return Err(format!(
-                                "Safety gate: expected Zen 4 CPU family {} (19h), found {}",
-                                ZEN4_CPU_FAMILY, fam
+                                "Safety gate: expected CPU family {} for {} (codename {}), found {}",
+                                expected_family,
+                                codename_display_name(codename),
+                                codename,
+                                fam
                             ));
                         }
                         break;
@@ -1058,8 +1084,8 @@ impl RyzenSmu {
         })
     }
 
-    /// Performs the driver version, Raphael codename (20), and Zen 4 CPU family (25) safety checks once
-    /// and returns a `VerifiedSmu` handle required by every SMU write method.
+    /// Performs the driver version, codename (Raphael 20 / Granite Ridge 23), and matching CPU family
+    /// safety checks once and returns a `VerifiedSmu` handle required by every SMU write method.
     pub fn verify(&self) -> Result<VerifiedSmu, String> {
         self.ensure_driver_loaded()?;
         let info = self.read_info()?;
@@ -1146,7 +1172,15 @@ impl RyzenSmu {
                                 }
                                 cmd::RSMU_SET_TDC_VDD_LIMIT => (8usize, (args[0] as f32) / 1000.0),
                                 cmd::RSMU_SET_TCTL_MAX => (10usize, args[0] as f32),
-                                cmd::RSMU_SET_EDC_VDD_LIMIT => (61usize, (args[0] as f32) / 1000.0),
+                                cmd::RSMU_SET_EDC_VDD_LIMIT => {
+                                    let pm_ver = fs::read(self.base_dir.join("pm_table_version"))
+                                        .ok()
+                                        .filter(|b| b.len() >= 4)
+                                        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                        .unwrap_or(PM_TABLE_VERSION_RAPHAEL);
+                                    let edc_idx = if (pm_ver >> 16) == 0x0062 { 63 } else { 61 };
+                                    (edc_idx, (args[0] as f32) / 1000.0)
+                                }
                                 _ => (0, 0.0),
                             };
                             if idx > 0 && bytes.len() >= (idx + 1) * 4 {
@@ -1309,8 +1343,8 @@ impl RyzenSmu {
     }
 }
 
-/// Verified SMU handle that guarantees `ryzen_smu` v0.1.7, Raphael codename (20),
-/// and Zen 4 CPU family (25) checks have passed before ANY RSMU/MP1/SMN opcode or PM table read can be issued.
+/// Verified SMU handle that guarantees `ryzen_smu` v0.1.7 and supported codename/CPU family
+/// checks (Raphael/Zen 4 or Granite Ridge/Zen 5) have passed before ANY RSMU/MP1/SMN opcode or PM table read can be issued.
 pub struct VerifiedSmu {
     smu: RyzenSmu,
     info: SmuInfo,
@@ -1321,8 +1355,8 @@ impl VerifiedSmu {
         &self.info
     }
 
-    /// Reads the live Raphael SMU PM Table (`0x00540104`) from `base_dir/pm_table`.
-    /// Requires a `VerifiedSmu` handle and validates `pm_table_version == PM_TABLE_VERSION_RAPHAEL`.
+    /// Reads the live SMU PM Table from `base_dir/pm_table`.
+    /// Requires a `VerifiedSmu` handle and validates `pm_table_version` against supported Raphael / Granite Ridge layouts.
     pub fn read_pm_table(&self) -> Result<PmTableTelemetry, String> {
         let _guard = SMU_CMD_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let ver_path = self.smu.base_dir.join("pm_table_version");
@@ -2324,38 +2358,78 @@ pub(crate) mod test_support {
         with_smt: bool,
         codename: u32,
     ) -> RyzenSmu {
+        let total_phys: usize = ccd_cores.iter().map(|s| s.len()).sum();
+        let is_granite_ridge = codename == CODENAME_GRANITERIDGE;
+        let pm_ver = if is_granite_ridge {
+            if ccd_cores.len() > 1 || total_phys > 8 {
+                PM_TABLE_VERSION_GRANITE_RIDGE_2CCD
+            } else {
+                PM_TABLE_VERSION_GRANITE_RIDGE_1CCD
+            }
+        } else {
+            PM_TABLE_VERSION_RAPHAEL
+        };
+
         let smu = RyzenSmu::with_sysfs_root(root);
         fs::create_dir_all(&smu.base_dir).unwrap();
         fs::write(smu.base_dir.join("drv_version"), "0.1.7\n").unwrap();
-        fs::write(smu.base_dir.join("version"), "84.79.224\n").unwrap();
-        fs::write(smu.base_dir.join("codename"), format!("{}\n", codename)).unwrap();
-        fs::write(smu.base_dir.join("mp1_if_version"), "0\n").unwrap();
         fs::write(
-            smu.base_dir.join("pm_table_version"),
-            PM_TABLE_VERSION_RAPHAEL.to_le_bytes(),
+            smu.base_dir.join("version"),
+            if is_granite_ridge {
+                "98.84.0\n"
+            } else {
+                "84.79.224\n"
+            },
         )
         .unwrap();
-        let mut fake_pm = vec![0u8; 1704];
-        fake_pm[2 * 4..3 * 4].copy_from_slice(&142.0f32.to_le_bytes());
-        fake_pm[8 * 4..9 * 4].copy_from_slice(&110.0f32.to_le_bytes());
-        fake_pm[10 * 4..11 * 4].copy_from_slice(&95.0f32.to_le_bytes());
-        fake_pm[61 * 4..62 * 4].copy_from_slice(&170.0f32.to_le_bytes());
+        fs::write(smu.base_dir.join("codename"), format!("{}\n", codename)).unwrap();
+        fs::write(
+            smu.base_dir.join("mp1_if_version"),
+            if is_granite_ridge { "2\n" } else { "0\n" },
+        )
+        .unwrap();
+        fs::write(smu.base_dir.join("pm_table_version"), pm_ver.to_le_bytes()).unwrap();
+        let pm_bytes_len = if is_granite_ridge && (ccd_cores.len() > 1 || total_phys > 8) {
+            2452
+        } else {
+            1704
+        };
+        let mut fake_pm = vec![0u8; pm_bytes_len];
+        if is_granite_ridge {
+            let ppt_def = if total_phys > 8 { 162.0f32 } else { 88.0f32 };
+            let tdc_def = if total_phys > 8 { 120.0f32 } else { 75.0f32 };
+            let edc_def = if total_phys > 8 { 180.0f32 } else { 150.0f32 };
+            fake_pm[2 * 4..3 * 4].copy_from_slice(&ppt_def.to_le_bytes());
+            fake_pm[8 * 4..9 * 4].copy_from_slice(&tdc_def.to_le_bytes());
+            fake_pm[10 * 4..11 * 4].copy_from_slice(&95.0f32.to_le_bytes());
+            fake_pm[63 * 4..64 * 4].copy_from_slice(&edc_def.to_le_bytes());
+        } else {
+            fake_pm[2 * 4..3 * 4].copy_from_slice(&142.0f32.to_le_bytes());
+            fake_pm[8 * 4..9 * 4].copy_from_slice(&110.0f32.to_le_bytes());
+            fake_pm[10 * 4..11 * 4].copy_from_slice(&95.0f32.to_le_bytes());
+            fake_pm[61 * 4..62 * 4].copy_from_slice(&170.0f32.to_le_bytes());
+        }
         fs::write(smu.base_dir.join("pm_table"), &fake_pm).unwrap();
 
         if let Some(parent) = smu.cpuinfo_path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
-        fs::write(
-            &smu.cpuinfo_path,
-            "processor\t: 0\ncpu family\t: 25\nmodel name\t: AMD Ryzen 7 7700X 8-Core Processor\n",
-        )
-        .unwrap();
+        let cpuinfo_text = if is_granite_ridge {
+            if total_phys == 12 {
+                "processor\t: 0\ncpu family\t: 26\nmodel name\t: AMD Ryzen 9 9900X 12-Core Processor\n"
+            } else if total_phys > 12 {
+                "processor\t: 0\ncpu family\t: 26\nmodel name\t: AMD Ryzen 9 9950X 16-Core Processor\n"
+            } else {
+                "processor\t: 0\ncpu family\t: 26\nmodel name\t: AMD Ryzen 7 9700X 8-Core Processor\n"
+            }
+        } else {
+            "processor\t: 0\ncpu family\t: 25\nmodel name\t: AMD Ryzen 7 7700X 8-Core Processor\n"
+        };
+        fs::write(&smu.cpuinfo_path, cpuinfo_text).unwrap();
 
         fs::create_dir_all(&smu.dmi_dir).unwrap();
         fs::write(smu.dmi_dir.join("board_vendor"), "ASUSTeK\n").unwrap();
         fs::write(smu.dmi_dir.join("board_name"), "ROG STRIX B650E-F\n").unwrap();
-
-        let total_phys: usize = ccd_cores.iter().map(|s| s.len()).sum();
         let default_ranks: [u32; 16] = [
             191, 176, 176, 181, 196, 186, 196, 171, 190, 175, 175, 180, 195, 185, 195, 170,
         ];
@@ -2577,6 +2651,35 @@ mod tests {
         let smn_file = smu.base_dir.join("smn");
         fs::write(&smn_file, 0x0005_0254u32.to_le_bytes()).unwrap();
         assert_eq!(verified.read_smn_register(0x0005_0254).unwrap(), 0x0005_0254);
+
+        // Granite Ridge (codename 23 + cpu family 26) verifies cleanly, and mismatched
+        // (codename 23, family 25) or (codename 20, family 26) are rejected by the safety gate.
+        let gr_root = unique_temp_dir("granite_ridge_gate");
+        let gr_smu = populate_fake_sysfs(&gr_root, 12, CODENAME_GRANITERIDGE);
+        let gr_verified = gr_smu.verify().expect("Granite Ridge (23, fam 26) should verify");
+        assert_eq!(gr_verified.info().codename, CODENAME_GRANITERIDGE);
+        let gr_pm = gr_verified.read_pm_table().expect("Granite Ridge PM table should parse");
+        assert_eq!(gr_pm.pm_version, PM_TABLE_VERSION_GRANITE_RIDGE_2CCD);
+        assert_eq!(gr_pm.ppt_limit_w, 162.0);
+        assert_eq!(gr_pm.tdc_limit_a, 120.0);
+        assert_eq!(gr_pm.edc_limit_a, 180.0);
+
+        fs::write(
+            &gr_smu.cpuinfo_path,
+            "processor\t: 0\ncpu family\t: 25\nmodel name\t: Mismatched Family\n",
+        )
+        .unwrap();
+        let mismatch_gr = gr_smu.verify().err().expect("(23, fam 25) must fail safety gate");
+        assert!(mismatch_gr.contains("Safety gate"), "got: {}", mismatch_gr);
+
+        fs::write(gr_smu.base_dir.join("codename"), format!("{}\n", CODENAME_RAPHAEL)).unwrap();
+        fs::write(
+            &gr_smu.cpuinfo_path,
+            "processor\t: 0\ncpu family\t: 26\nmodel name\t: Mismatched Family\n",
+        )
+        .unwrap();
+        let mismatch_raph = gr_smu.verify().err().expect("(20, fam 26) must fail safety gate");
+        assert!(mismatch_raph.contains("Safety gate"), "got: {}", mismatch_raph);
     }
 
     #[test]
@@ -2885,6 +2988,81 @@ mod tests {
         assert_eq!(parsed.core_temp_c[0], 55.0);
 
         assert!(parse_pm_table_bytes(PM_TABLE_VERSION_RAPHAEL, &[0u8; 64]).is_err());
+
+        // Granite Ridge 1-CCD (0x00620105): 8 core slots at core_base=301, EDC at 63/64, FCLK/UCLK/MCLK at 71/75/79
+        let mut gr1 = vec![0u8; 0x724];
+        let mut set_gr1 = |idx: usize, val: f32| {
+            gr1[idx * 4..(idx + 1) * 4].copy_from_slice(&val.to_le_bytes());
+        };
+        set_gr1(2, 88.0);
+        set_gr1(8, 75.0);
+        set_gr1(10, 95.0);
+        set_gr1(63, 150.0);
+        set_gr1(64, 48.0);
+        set_gr1(71, 2000.0);
+        set_gr1(75, 3000.0);
+        set_gr1(79, 3000.0);
+        set_gr1(301, 5.2); // core 0 power
+        set_gr1(309, 1.15); // core 0 voltage
+        set_gr1(317, 52.0); // core 0 temp
+        set_gr1(325, 5.45); // core 0 clk
+        let parsed_gr1 = parse_pm_table_bytes(PM_TABLE_VERSION_GRANITE_RIDGE_1CCD, &gr1).unwrap();
+        assert_eq!(parsed_gr1.pm_version, PM_TABLE_VERSION_GRANITE_RIDGE_1CCD);
+        assert_eq!(parsed_gr1.edc_limit_a, 150.0);
+        assert_eq!(parsed_gr1.edc_value_a, 48.0);
+        assert_eq!(parsed_gr1.fclk_mhz, 2000.0);
+        assert_eq!(parsed_gr1.uclk_mhz, 3000.0);
+        assert_eq!(parsed_gr1.mclk_mhz, 3000.0);
+        assert_eq!(parsed_gr1.core_power_w[0], 5.2);
+        assert_eq!(parsed_gr1.core_voltage_v[0], 1.15);
+        assert_eq!(parsed_gr1.core_temp_c[0], 52.0);
+        assert_eq!(parsed_gr1.core_clk_ghz[0], 5.45);
+
+        // Granite Ridge 2-CCD (0x00620205) with 12 active cores (4 fused-off slots at indices 2,3,12,13)
+        let mut gr2 = vec![0u8; 0x994];
+        let mut set_gr2 = |idx: usize, val: f32| {
+            gr2[idx * 4..(idx + 1) * 4].copy_from_slice(&val.to_le_bytes());
+        };
+        set_gr2(2, 162.0);
+        set_gr2(8, 120.0);
+        set_gr2(10, 95.0);
+        set_gr2(63, 180.0);
+        set_gr2(64, 92.5);
+        set_gr2(71, 2000.0);
+        set_gr2(75, 3000.0);
+        set_gr2(79, 3000.0);
+        let active_slots = [0usize, 1, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15];
+        for (logical, &slot) in active_slots.iter().enumerate() {
+            set_gr2(301 + slot, 3.0 + logical as f32 * 0.1);
+            set_gr2(301 + 16 + slot, 1.10 + logical as f32 * 0.01);
+            set_gr2(301 + 32 + slot, 40.0 + logical as f32);
+            set_gr2(301 + 48 + slot, 5.0 + logical as f32 * 0.05);
+            set_gr2(301 + 64 + slot, 4.8 + logical as f32 * 0.05);
+            set_gr2(301 + 80 + slot, 80.0);
+        }
+        // Fused-off slots may still carry ambient temp values while power/voltage/clk are 0.0
+        for &fused in &[2usize, 3, 12, 13] {
+            set_gr2(301 + 32 + fused, 33.0);
+        }
+        let parsed_gr2 = parse_pm_table_bytes(PM_TABLE_VERSION_GRANITE_RIDGE_2CCD, &gr2).unwrap();
+        assert_eq!(parsed_gr2.pm_version, PM_TABLE_VERSION_GRANITE_RIDGE_2CCD);
+        assert_eq!(parsed_gr2.edc_limit_a, 180.0);
+        assert_eq!(parsed_gr2.edc_value_a, 92.5);
+        assert_eq!(parsed_gr2.fclk_mhz, 2000.0);
+        assert_eq!(parsed_gr2.uclk_mhz, 3000.0);
+        assert_eq!(parsed_gr2.mclk_mhz, 3000.0);
+        // Active cores 0..11 compacted sequentially; slots 12..15 zeroed
+        for logical in 0..12 {
+            assert!((parsed_gr2.core_power_w[logical] - (3.0 + logical as f32 * 0.1)).abs() < 1e-4);
+            assert!((parsed_gr2.core_temp_c[logical] - (40.0 + logical as f32)).abs() < 1e-4);
+            assert!((parsed_gr2.core_clk_ghz[logical] - (5.0 + logical as f32 * 0.05)).abs() < 1e-4);
+        }
+        for empty in 12..16 {
+            assert_eq!(parsed_gr2.core_power_w[empty], 0.0);
+            assert_eq!(parsed_gr2.core_voltage_v[empty], 0.0);
+            assert_eq!(parsed_gr2.core_temp_c[empty], 0.0);
+        }
+        assert!(parse_pm_table_bytes(PM_TABLE_VERSION_GRANITE_RIDGE_2CCD, &[0u8; 1000]).is_err());
     }
 
     #[test]

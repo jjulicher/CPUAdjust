@@ -487,7 +487,14 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                     let save_reset_co = co_reset_to_bios;
                     let save_tctl = tctl_dirty;
                     let tctl_to_save = staged_tctl;
+                    let cpu_model_for_save = smu.cpu_model_name();
+                    let cpu_dir_for_save = smu.cpu_dir.clone();
                     match CpuAdjustConfig::update_file_detailed(config_path, |cfg| {
+                        CpuAdjustConfig::reset_if_foreign_cpu(
+                            cfg,
+                            &cpu_model_for_save,
+                            &cpu_dir_for_save,
+                        );
                         cfg.apply_staged_co_edits(
                             save_reset_co,
                             save_all_co,
@@ -617,7 +624,11 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                         _ => "stock",
                     };
                     if preset == "stock" && pending_force_reset {
-                        match CpuAdjustConfig::overwrite_file_forced(config_path, |_| Ok(())) {
+                        let cpu_model_for_save = smu.cpu_model_name();
+                        match CpuAdjustConfig::overwrite_file_forced(config_path, |cfg| {
+                            cfg.cpu_model = Some(cpu_model_for_save);
+                            Ok(())
+                        }) {
                             Ok(default_cfg) => {
                                 last_saved_mtime = file_mtime_ms(config_path);
                                 let (new_co, new_all, new_tctl) =
@@ -657,7 +668,14 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                         }
                     } else {
                         let mut preset_desc = "";
+                        let cpu_model_for_save = smu.cpu_model_name();
+                        let cpu_dir_for_save = smu.cpu_dir.clone();
                         match CpuAdjustConfig::update_file_detailed(config_path, |cfg| {
+                            CpuAdjustConfig::reset_if_foreign_cpu(
+                                cfg,
+                                &cpu_model_for_save,
+                                &cpu_dir_for_save,
+                            );
                             preset_desc = cfg.apply_preset_from_sysfs(preset, &smu.cpu_dir)?;
                             validate_config_topology(cfg, &smu.cpu_dir)?;
                             Ok(())

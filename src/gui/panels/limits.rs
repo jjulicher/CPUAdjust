@@ -166,7 +166,14 @@ impl NativeGuiState {
         // 2. PPT Limit Box
         let b2x = b1x + box_w + sc(12);
         fb.draw_card_thick(b2x, b1y, box_w, box_h, COL_BG_CARD_ALT, COL_BORDER, bdr);
-        let ppt_val = self.staged_ppt.unwrap_or(142);
+        let default_ppt = self
+            .snap
+            .pm_table
+            .as_ref()
+            .map(|p| p.ppt_limit_w.round() as u32)
+            .filter(|&v| (35..=230).contains(&v))
+            .unwrap_or(142);
+        let ppt_val = self.staged_ppt.unwrap_or(default_ppt);
         let ppt_str = self
             .staged_ppt
             .map(|v| format!("{} W", v))
@@ -223,11 +230,15 @@ impl NativeGuiState {
             s,
             UiAction::PptSlider,
         );
+        let ppt_hint = match self.snap.pm_table.as_ref().filter(|p| p.ppt_limit_w > 0.0) {
+            Some(pm) => format!("Active Limit: {:.0} W  |  65W Eco: 88 W", pm.ppt_limit_w),
+            None => "BIOS Default  |  65W Eco: 88 W".to_string(),
+        };
         fb.draw_text_fit(
             b2x + sc(14),
             b1y + sc(74),
             box_w - sc(28),
-            "7700X Stock: 142 W  |  65W Eco: 88 W",
+            &ppt_hint,
             COL_TEXT_MUTED,
             box_sub_fpx,
             min_fpx,
@@ -238,7 +249,14 @@ impl NativeGuiState {
         // 3. TDC Limit Box
         let b3y = b1y + box_h + sc(12);
         fb.draw_card_thick(b1x, b3y, box_w, box_h, COL_BG_CARD_ALT, COL_BORDER, bdr);
-        let tdc_val = self.staged_tdc.unwrap_or(110);
+        let default_tdc = self
+            .snap
+            .pm_table
+            .as_ref()
+            .map(|p| p.tdc_limit_a.round() as u32)
+            .filter(|&v| (20..=180).contains(&v))
+            .unwrap_or(110);
+        let tdc_val = self.staged_tdc.unwrap_or(default_tdc);
         let tdc_str = self
             .staged_tdc
             .map(|v| format!("{} A", v))
@@ -295,11 +313,15 @@ impl NativeGuiState {
             s,
             UiAction::TdcSlider,
         );
+        let tdc_hint = match self.snap.pm_table.as_ref().filter(|p| p.tdc_limit_a > 0.0) {
+            Some(pm) => format!("Active Limit: {:.0} A  |  65W Eco: 75 A", pm.tdc_limit_a),
+            None => "BIOS Default  |  65W Eco: 75 A".to_string(),
+        };
         fb.draw_text_fit(
             b1x + sc(14),
             b3y + sc(74),
             box_w - sc(28),
-            "7700X Stock: 110 A  |  65W Eco: 75 A",
+            &tdc_hint,
             COL_TEXT_MUTED,
             box_sub_fpx,
             min_fpx,
@@ -309,7 +331,14 @@ impl NativeGuiState {
 
         // 4. EDC Limit Box
         fb.draw_card_thick(b2x, b3y, box_w, box_h, COL_BG_CARD_ALT, COL_BORDER, bdr);
-        let edc_val = self.staged_edc.unwrap_or(170);
+        let default_edc = self
+            .snap
+            .pm_table
+            .as_ref()
+            .map(|p| p.edc_limit_a.round() as u32)
+            .filter(|&v| (30..=250).contains(&v))
+            .unwrap_or(170);
+        let edc_val = self.staged_edc.unwrap_or(default_edc);
         let edc_str = self
             .staged_edc
             .map(|v| format!("{} A", v))
@@ -366,11 +395,15 @@ impl NativeGuiState {
             s,
             UiAction::EdcSlider,
         );
+        let edc_hint = match self.snap.pm_table.as_ref().filter(|p| p.edc_limit_a > 0.0) {
+            Some(pm) => format!("Active Limit: {:.0} A  |  65W Eco: 150 A", pm.edc_limit_a),
+            None => "BIOS Default  |  65W Eco: 150 A".to_string(),
+        };
         fb.draw_text_fit(
             b2x + sc(14),
             b3y + sc(74),
             box_w - sc(28),
-            "7700X Stock: 170 A  |  65W Eco: 150 A",
+            &edc_hint,
             COL_TEXT_MUTED,
             box_sub_fpx,
             min_fpx,

@@ -66,8 +66,8 @@ const SMU_ADV_SETUP_STEPS: &[(&str, &str)] = &[
         "sudo cp -r driver/ryzen_smu /usr/src/ryzen_smu-0.1.7\nsudo dkms add -m ryzen_smu -v 0.1.7 && sudo dkms build -m ryzen_smu -v 0.1.7 && sudo dkms install -m ryzen_smu -v 0.1.7\nsudo modprobe ryzen_smu\necho \"ryzen_smu\" | sudo tee /etc/modules-load.d/ryzen_smu.conf",
     ),
     (
-        "2. Verify Driver Interface & Raphael Codename (20)",
-        "ls -la /sys/kernel/ryzen_smu_drv/\ncat /sys/kernel/ryzen_smu_drv/drv_version    # Expected: 0.1.7\ncat /sys/kernel/ryzen_smu_drv/codename       # Expected: 20 (Raphael)",
+        "2. Verify Driver Interface & CPU Codename (Raphael 20 / Granite Ridge 23)",
+        "ls -la /sys/kernel/ryzen_smu_drv/\ncat /sys/kernel/ryzen_smu_drv/drv_version    # Expected: 0.1.7\ncat /sys/kernel/ryzen_smu_drv/codename       # Expected: 20 (Raphael) or 23 (Granite Ridge)",
     ),
     (
         "3. Install CPUAdjust Service & Config Permissions",
@@ -102,21 +102,77 @@ impl HardwareSubsystem for SmuAdvancedTelemetry {
 }
 
 pub const PM_TABLE_VERSION_RAPHAEL: u32 = 0x0054_0104;
+pub const PM_TABLE_VERSION_GRANITE_RIDGE_1CCD: u32 = 0x0062_0105;
+pub const PM_TABLE_VERSION_GRANITE_RIDGE_2CCD: u32 = 0x0062_0205;
 
-/// Parses raw little-endian float bytes from a Raphael PM Table (`0x00540104`).
-pub fn parse_pm_table_bytes(pm_version: u32, raw_bytes: &[u8]) -> Result<PmTableTelemetry, String> {
-    if pm_version != PM_TABLE_VERSION_RAPHAEL {
-        return Err(format!(
-            "Unsupported PM table version 0x{:08X} (expected Raphael 0x{:08X})",
-            pm_version, PM_TABLE_VERSION_RAPHAEL
-        ));
+struct PmTableLayout {
+    min_floats: usize,
+    edc_limit_idx: usize,
+    edc_value_idx: usize,
+    fclk_idx: usize,
+    uclk_idx: usize,
+    mclk_idx: usize,
+    core_base: usize,
+    core_slots: usize,
+}
+
+fn pm_table_layout(pm_version: u32) -> Result<PmTableLayout, String> {
+    match pm_version {
+        0x0054_0100..=0x0054_0108 => Ok(PmTableLayout {
+            min_floats: 349,
+            edc_limit_idx: 61,
+            edc_value_idx: 62,
+            fclk_idx: 70,
+            uclk_idx: 74,
+            mclk_idx: 78,
+            core_base: 293,
+            core_slots: 8,
+        }),
+        0x0054_0004 | 0x0054_0005 | 0x0054_0208 => Ok(PmTableLayout {
+            min_floats: 390,
+            edc_limit_idx: 61,
+            edc_value_idx: 62,
+            fclk_idx: 70,
+            uclk_idx: 74,
+            mclk_idx: 78,
+            core_base: 293,
+            core_slots: 16,
+        }),
+        PM_TABLE_VERSION_GRANITE_RIDGE_1CCD => Ok(PmTableLayout {
+            min_floats: 349,
+            edc_limit_idx: 63,
+            edc_value_idx: 64,
+            fclk_idx: 71,
+            uclk_idx: 75,
+            mclk_idx: 79,
+            core_base: 301,
+            core_slots: 8,
+        }),
+        PM_TABLE_VERSION_GRANITE_RIDGE_2CCD => Ok(PmTableLayout {
+            min_floats: 397,
+            edc_limit_idx: 63,
+            edc_value_idx: 64,
+            fclk_idx: 71,
+            uclk_idx: 75,
+            mclk_idx: 79,
+            core_base: 301,
+            core_slots: 16,
+        }),
+        _ => Err(format!("Unsupported PM table version 0x{:08X}", pm_version)),
     }
+}
+
+/// Parses raw little-endian float bytes from a supported Raphael or Granite Ridge PM Table.
+pub fn parse_pm_table_bytes(pm_version: u32, raw_bytes: &[u8]) -> Result<PmTableTelemetry, String> {
+    let layout = pm_table_layout(pm_version)?;
     let float_count = raw_bytes.len() / 4;
-    if float_count < 349 {
+    if float_count < layout.min_floats {
         return Err(format!(
-            "PM table too small: got {} floats ({} bytes), expected at least 349",
+            "PM table too small for version 0x{:08X}: got {} floats ({} bytes), expected at least {}",
+            pm_version,
             float_count,
-            raw_bytes.len()
+            raw_bytes.len(),
+            layout.min_floats
         ));
     }
 
@@ -138,6 +194,30 @@ pub fn parse_pm_table_bytes(pm_version: u32, raw_bytes: &[u8]) -> Result<PmTable
         }
     };
 
+    let mut raw_power = [0.0f32; MAX_RYZEN_CORES];
+    let mut raw_voltage = [0.0f32; MAX_RYZEN_CORES];
+    let mut raw_temp = [0.0f32; MAX_RYZEN_CORES];
+    let mut raw_clk = [0.0f32; MAX_RYZEN_CORES];
+    let mut raw_eff_clk = [0.0f32; MAX_RYZEN_CORES];
+    let mut raw_c0 = [0.0f32; MAX_RYZEN_CORES];
+
+    let stride = layout.core_slots;
+    let slots = stride.min(MAX_RYZEN_CORES);
+    for s in 0..slots {
+        raw_power[s] = read_f32(layout.core_base + s);
+        raw_voltage[s] = read_f32(layout.core_base + stride + s);
+        raw_temp[s] = read_f32(layout.core_base + 2 * stride + s);
+        raw_clk[s] = read_f32(layout.core_base + 3 * stride + s);
+        raw_eff_clk[s] = read_f32(layout.core_base + 4 * stride + s);
+        raw_c0[s] = read_f32(layout.core_base + 5 * stride + s);
+    }
+
+    // Compact fused-off core slots (e.g. 12-core 7900X/9900X in a 16-slot 2-CCD PM table)
+    // sequentially into 0..active.len() so they align with logical physical core indices.
+    let active: Vec<usize> = (0..slots)
+        .filter(|&s| raw_voltage[s] > 0.0 || raw_clk[s] > 0.0 || raw_power[s] > 0.0)
+        .collect();
+
     let mut core_power_w = [0.0f32; MAX_RYZEN_CORES];
     let mut core_voltage_v = [0.0f32; MAX_RYZEN_CORES];
     let mut core_temp_c = [0.0f32; MAX_RYZEN_CORES];
@@ -145,15 +225,22 @@ pub fn parse_pm_table_bytes(pm_version: u32, raw_bytes: &[u8]) -> Result<PmTable
     let mut core_eff_clk_ghz = [0.0f32; MAX_RYZEN_CORES];
     let mut core_c0_pct = [0.0f32; MAX_RYZEN_CORES];
 
-    // CCD1 cores 0..8 live at offsets 293..341 in the Raphael PM table
-    let ccd1_cores = 8.min(MAX_RYZEN_CORES);
-    for c in 0..ccd1_cores {
-        core_power_w[c] = read_f32(293 + c);
-        core_voltage_v[c] = read_f32(301 + c);
-        core_temp_c[c] = read_f32(309 + c);
-        core_clk_ghz[c] = read_f32(317 + c);
-        core_eff_clk_ghz[c] = read_f32(325 + c);
-        core_c0_pct[c] = read_f32(333 + c);
+    if !active.is_empty() && active.len() < slots {
+        for (dst, &src) in active.iter().enumerate() {
+            core_power_w[dst] = raw_power[src];
+            core_voltage_v[dst] = raw_voltage[src];
+            core_temp_c[dst] = raw_temp[src];
+            core_clk_ghz[dst] = raw_clk[src];
+            core_eff_clk_ghz[dst] = raw_eff_clk[src];
+            core_c0_pct[dst] = raw_c0[src];
+        }
+    } else {
+        core_power_w[..slots].copy_from_slice(&raw_power[..slots]);
+        core_voltage_v[..slots].copy_from_slice(&raw_voltage[..slots]);
+        core_temp_c[..slots].copy_from_slice(&raw_temp[..slots]);
+        core_clk_ghz[..slots].copy_from_slice(&raw_clk[..slots]);
+        core_eff_clk_ghz[..slots].copy_from_slice(&raw_eff_clk[..slots]);
+        core_c0_pct[..slots].copy_from_slice(&raw_c0[..slots]);
     }
 
     Ok(PmTableTelemetry {
@@ -164,14 +251,14 @@ pub fn parse_pm_table_bytes(pm_version: u32, raw_bytes: &[u8]) -> Result<PmTable
         tdc_value_a: read_f32(9),
         tctl_limit_c: read_f32(10),
         tctl_value_c: read_f32(11),
-        edc_limit_a: read_f32(61),
-        edc_value_a: read_f32(62),
+        edc_limit_a: read_f32(layout.edc_limit_idx),
+        edc_value_a: read_f32(layout.edc_value_idx),
         vddcr_cpu_v: read_f32(18),
         vddcr_soc_v: read_f32(19),
         socket_power_w: read_f32(26),
-        fclk_mhz: read_f32(70),
-        uclk_mhz: read_f32(74),
-        mclk_mhz: read_f32(78),
+        fclk_mhz: read_f32(layout.fclk_idx),
+        uclk_mhz: read_f32(layout.uclk_idx),
+        mclk_mhz: read_f32(layout.mclk_idx),
         core_power_w,
         core_voltage_v,
         core_temp_c,
