@@ -1,0 +1,6 @@
+# Created by Justin Julicher, 2026-12-17
+# rustfmt settings for CPUAdjust.
+#
+# Hard tabs let each reader choose their own indent width, and having rustfmt
+# enforce it keeps later diffs free of mixed-indentation noise.
+hard_tabs = true
