@@ -2069,10 +2069,7 @@ impl BackendClient {
 				.unwrap_or_else(|e| e.into_inner()) = None;
 		}
 
-		let req = format!(
-			"GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-			path, self.addr
-		);
+		let req = build_client_get_request(path, &self.addr);
 		stream
 			.write_all(req.as_bytes())
 			.map_err(|e| format!("Write failed: {}", e))?;
@@ -2146,6 +2143,14 @@ impl Drop for ActiveClientGuard {
 	fn drop(&mut self) {
 		self.0.fetch_sub(1, Ordering::SeqCst);
 	}
+}
+
+/// Shared with the route tests so they prove the trust check accepts exactly what the GUI, TUI and CLI send.
+fn build_client_get_request(path: &str, host: &str) -> String {
+	format!(
+		"GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+		path, host
+	)
 }
 
 fn handle_client(mut stream: TcpStream, server_port: u16, state: Arc<Mutex<DaemonSharedState>>) {
@@ -2763,6 +2768,102 @@ mod tests {
 			"got: {}",
 			r5
 		);
+	}
+
+	/// Goes through a real loopback socket (rather than calling `is_trusted_request`) so header parsing and the
+	/// check-before-routing order are covered, without starting the daemon's apply worker or sampler.
+	fn route_raw_request(build_request: impl FnOnce(u16) -> String) -> String {
+		let root = unique_temp_dir("route");
+		let smu = populate_fake_sysfs(&root, 8, CODENAME_RAPHAEL);
+		let state = Arc::new(Mutex::new(DaemonSharedState::new_with_mode(
+			smu,
+			root.join("config.toml"),
+			CpuAdjustConfig::default(),
+			true,
+			None,
+		)));
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server = thread::spawn(move || {
+			let (stream, _) = listener.accept().unwrap();
+			handle_client(stream, port, state);
+		});
+		let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+		// A stuck handler should fail the test rather than hang the suite.
+		client
+			.set_read_timeout(Some(Duration::from_secs(5)))
+			.unwrap();
+		client.write_all(build_request(port).as_bytes()).unwrap();
+		let mut resp = String::new();
+		let _ = client.read_to_string(&mut resp);
+		server.join().unwrap();
+		resp
+	}
+
+	#[test]
+	fn test_route_cross_origin_text_plain_post_is_forbidden() {
+		// A browser sends text/plain POSTs cross-origin without a CORS preflight, so the Origin
+		// check is the only thing standing between a web page and the daemon. The near-miss
+		// origins catch a check that only compares a prefix or ignores the port.
+		let origins: [fn(u16) -> String; 4] = [
+			|_| "http://evil.example".to_string(),
+			|_| "null".to_string(),
+			|port| format!("http://127.0.0.1:{}.evil.example", port),
+			|port| format!("http://localhost:{}", port.wrapping_add(1)),
+		];
+		for origin_for in origins {
+			let mut sent_origin = String::new();
+			let resp = route_raw_request(|port| {
+				sent_origin = origin_for(port);
+				format!(
+					"POST /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\n\
+					 Content-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}",
+					port, sent_origin
+				)
+			});
+			assert!(
+				resp.starts_with("HTTP/1.1 403 Forbidden"),
+				"Origin {} must be refused before routing, got: {}",
+				sent_origin,
+				resp
+			);
+		}
+	}
+
+	#[test]
+	fn test_route_dns_rebinding_host_is_forbidden() {
+		// After DNS rebinding the browser talks to 127.0.0.1 but still sends the attacker's
+		// hostname, and the page counts as same-origin so no Origin header is sent.
+		// The look-alike names catch a check that only compares a prefix or ignores the port.
+		let hosts: [fn(u16) -> String; 3] = [
+			|port| format!("rebind.attacker.example:{}", port),
+			|port| format!("localhost.attacker.example:{}", port),
+			|port| format!("127.0.0.1:{}", port.wrapping_add(1)),
+		];
+		for host_for in hosts {
+			let mut sent_host = String::new();
+			let resp = route_raw_request(|port| {
+				sent_host = host_for(port);
+				format!("GET /api/status HTTP/1.1\r\nHost: {}\r\n\r\n", sent_host)
+			});
+			assert!(
+				resp.starts_with("HTTP/1.1 403 Forbidden"),
+				"Host {} must be refused, got: {}",
+				sent_host,
+				resp
+			);
+		}
+	}
+
+	#[test]
+	fn test_route_cli_request_is_allowed() {
+		let resp = route_raw_request(|port| {
+			build_client_get_request("/api/status", &format!("127.0.0.1:{}", port))
+		});
+		assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {}", resp);
+		assert!(resp.contains("\"num_cores\":8"), "got: {}", resp);
+		// CORS headers would let other origins read the response.
+		assert!(!resp.to_ascii_lowercase().contains("access-control-"));
 	}
 
 	#[test]
