@@ -116,12 +116,10 @@ pub fn read_amd_pstate_telemetry_from(cpu_root: &Path) -> AmdPstateTelemetry {
     let pstate_dir = cpu_root.join("amd_pstate");
     let pol0 = cpu_root.join("cpufreq/policy0");
 
-    let read_str = |p: PathBuf| -> Option<String> {
-        fs::read_to_string(p).ok().map(|s| s.trim().to_string())
-    };
-    let read_khz_to_mhz = |p: PathBuf| -> Option<u32> {
-        read_str(p)?.parse::<u32>().ok().map(|khz| khz / 1000)
-    };
+    let read_str =
+        |p: PathBuf| -> Option<String> { fs::read_to_string(p).ok().map(|s| s.trim().to_string()) };
+    let read_khz_to_mhz =
+        |p: PathBuf| -> Option<u32> { read_str(p)?.parse::<u32>().ok().map(|khz| khz / 1000) };
 
     if let Some(status) = read_str(pstate_dir.join("status")) {
         t.status = status;
@@ -181,8 +179,8 @@ pub fn read_amd_pstate_telemetry_from(cpu_root: &Path) -> AmdPstateTelemetry {
     if let Some(nl) = read_khz_to_mhz(pol0.join("amd_pstate_lowest_nonlinear_freq")) {
         t.lowest_nonlinear_freq_mhz = nl;
     }
-    if let Some(b) = read_str(pol0.join("boost"))
-        .or_else(|| read_str(cpu_root.join("cpufreq/boost")))
+    if let Some(b) =
+        read_str(pol0.join("boost")).or_else(|| read_str(cpu_root.join("cpufreq/boost")))
     {
         t.boost_enabled = Some(b == "1" || b.eq_ignore_ascii_case("enabled"));
     }
@@ -196,7 +194,12 @@ pub fn read_amd_pstate_telemetry_from(cpu_root: &Path) -> AmdPstateTelemetry {
 /// Does NOT silently modify `scaling_governor`: if `epp != "performance"` and any policy's governor
 /// is currently `"performance"`, returns a clear error explaining that `pstate_governor` must be `"powersave"`.
 pub fn set_amd_pstate_epp_at(cpu_root: &Path, epp: &str) -> Result<(), String> {
-    let valid = ["performance", "balance_performance", "balance_power", "power"];
+    let valid = [
+        "performance",
+        "balance_performance",
+        "balance_power",
+        "power",
+    ];
     if !valid.contains(&epp) {
         return Err(format!(
             "Invalid EPP profile '{}'. Valid profiles: performance, balance_performance, balance_power, power",
@@ -356,10 +359,7 @@ pub fn set_amd_pstate_boost_at(cpu_root: &Path, enabled: bool) -> Result<(), Str
 pub fn set_amd_pstate_dynamic_epp_at(cpu_root: &Path, enabled: bool) -> Result<(), String> {
     let path = cpu_root.join("amd_pstate/dynamic_epp");
     if !path.exists() {
-        return Err(format!(
-            "{} not available on this kernel",
-            path.display()
-        ));
+        return Err(format!("{} not available on this kernel", path.display()));
     }
     let val = if enabled { "enabled\n" } else { "disabled\n" };
     if fs::write(&path, val).is_err() {

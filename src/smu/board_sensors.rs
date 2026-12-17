@@ -26,12 +26,10 @@ pub fn read_board_telemetry_from(hwmon_root: &Path) -> BoardTelemetry {
         return board;
     };
 
-    let read_u32 = |p: PathBuf| -> Option<u32> {
-        fs::read_to_string(p).ok()?.trim().parse::<u32>().ok()
-    };
-    let read_f32 = |p: PathBuf| -> Option<f32> {
-        fs::read_to_string(p).ok()?.trim().parse::<f32>().ok()
-    };
+    let read_u32 =
+        |p: PathBuf| -> Option<u32> { fs::read_to_string(p).ok()?.trim().parse::<u32>().ok() };
+    let read_f32 =
+        |p: PathBuf| -> Option<f32> { fs::read_to_string(p).ok()?.trim().parse::<f32>().ok() };
 
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();

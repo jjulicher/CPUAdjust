@@ -14,9 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::CpuAdjustConfig;
 
-pub use board_sensors::{
-    read_board_telemetry_from, BoardTelemetry, DEFAULT_HWMON_SYSFS_ROOT,
-};
+pub use board_sensors::{read_board_telemetry_from, BoardTelemetry, DEFAULT_HWMON_SYSFS_ROOT};
 pub use igpu::{
     read_igpu_telemetry_from, set_igpu_dpm_level_at, IgpuTelemetry, DEFAULT_DRM_SYSFS_ROOT,
 };
@@ -155,11 +153,7 @@ fn write_runtime_file_atomic(path: &Path, payload: &[u8]) -> Result<(), String> 
         }
     }
 
-    let tmp_path = PathBuf::from(format!(
-        "{}.tmp.{}",
-        path.display(),
-        std::process::id()
-    ));
+    let tmp_path = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
     let _ = fs::remove_file(&tmp_path);
     let mut tmp_file = OpenOptions::new()
         .write(true)
@@ -483,7 +477,10 @@ impl BootBaseline {
     /// Companion file in `/run/cpu-adjust/` recording the last `CpuAdjustConfig` applied by the daemon
     /// or root direct-apply during this boot, so both paths share one view of what is currently applied.
     pub fn last_applied_path(boot_baseline_path: &Path) -> PathBuf {
-        PathBuf::from(format!("{}.last_applied.toml", boot_baseline_path.display()))
+        PathBuf::from(format!(
+            "{}.last_applied.toml",
+            boot_baseline_path.display()
+        ))
     }
 
     pub fn load_last_applied(smu: &RyzenSmu) -> Option<CpuAdjustConfig> {
@@ -616,9 +613,8 @@ pub struct SmuInfo {
 /// - `[19:16]` Reserved (`0`)
 /// - `[15:0]`  Signed 16-bit Curve Optimizer margin (two's complement, e.g. `-10` -> `0xFFF6`)
 pub fn encode_core_margin_arg(ccd: u8, ccx: u8, core: u8, margin: i16) -> u32 {
-    let mask = (((ccd as u32) & 0xF) << 28)
-        | (((ccx as u32) & 0xF) << 24)
-        | (((core as u32) & 0xF) << 20);
+    let mask =
+        (((ccd as u32) & 0xF) << 28) | (((ccx as u32) & 0xF) << 24) | (((core as u32) & 0xF) << 20);
     let margin_bits = (margin as u16) as u32;
     mask | margin_bits
 }
@@ -940,7 +936,10 @@ impl RyzenSmu {
     #[cfg(test)]
     pub fn fail_smu_command(&self, op: u32) {
         if let Some(ref m) = self.mock_mailbox {
-            m.lock().unwrap_or_else(|e| e.into_inner()).fail_ops.insert(op);
+            m.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .fail_ops
+                .insert(op);
         }
     }
 
@@ -1054,7 +1053,12 @@ impl RyzenSmu {
                 if let Some((k, v)) = line.split_once(':') {
                     if k.trim() == "cpu family" {
                         let fam: u32 = v.trim().parse().map_err(|e| {
-                            format!("Invalid cpu family '{}' in {}: {}", v.trim(), self.cpuinfo_path.display(), e)
+                            format!(
+                                "Invalid cpu family '{}' in {}: {}",
+                                v.trim(),
+                                self.cpuinfo_path.display(),
+                                e
+                            )
                         })?;
                         if fam != expected_family {
                             return Err(format!(
@@ -1244,7 +1248,12 @@ impl RyzenSmu {
                 .seek(SeekFrom::Start(0))
                 .map_err(|e| format!("Seek {} failed: {}", cmd_path.display(), e))?;
             cmd_file.write_all(&op.to_le_bytes()).map_err(|e| {
-                format!("Write {} (op 0x{:02X}) failed: {}", cmd_path.display(), op, e)
+                format!(
+                    "Write {} (op 0x{:02X}) failed: {}",
+                    cmd_path.display(),
+                    op,
+                    e
+                )
             })?;
 
             let mut rsp_buf = [0u8; 4];
@@ -1367,12 +1376,8 @@ impl VerifiedSmu {
         if ver_bytes.len() < 4 {
             return Err("pm_table_version shorter than 4 bytes".to_string());
         }
-        let pm_version = u32::from_le_bytes([
-            ver_bytes[0],
-            ver_bytes[1],
-            ver_bytes[2],
-            ver_bytes[3],
-        ]);
+        let pm_version =
+            u32::from_le_bytes([ver_bytes[0], ver_bytes[1], ver_bytes[2], ver_bytes[3]]);
 
         let raw_table = fs::read(&tbl_path)
             .map_err(|e| format!("Failed to read {}: {}", tbl_path.display(), e))?;
@@ -1394,9 +1399,9 @@ impl VerifiedSmu {
         let (ccd, core_in_ccd) = mapping[core as usize];
         let mut args = [0u32; 6];
         args[0] = encode_core_margin_arg(ccd, 0, core_in_ccd, 0);
-        let status = self
-            .smu
-            .send_command(Mailbox::Rsmu, cmd::RSMU_GET_DLDO_PSM_MARGIN, &mut args)?;
+        let status =
+            self.smu
+                .send_command(Mailbox::Rsmu, cmd::RSMU_GET_DLDO_PSM_MARGIN, &mut args)?;
         if status != SmuStatus::Ok {
             return Err(format!(
                 "RSMU GetDldoPsmMargin (0xD5) for core {} failed: {}",
@@ -1420,11 +1425,9 @@ impl VerifiedSmu {
     /// Reads the current iGPU (GFX) Curve Optimizer margin via RSMU `0xD6` (`GetGfxDldoPsmMargin`).
     pub fn get_gfx_co_margin(&self) -> Result<i16, String> {
         let mut args = [0u32; 6];
-        let status = self.smu.send_command(
-            Mailbox::Rsmu,
-            cmd::RSMU_GET_GFX_DLDO_PSM_MARGIN,
-            &mut args,
-        )?;
+        let status =
+            self.smu
+                .send_command(Mailbox::Rsmu, cmd::RSMU_GET_GFX_DLDO_PSM_MARGIN, &mut args)?;
         if status != SmuStatus::Ok {
             return Err(format!(
                 "RSMU GetGfxDldoPsmMargin (0xD6) failed: {}",
@@ -1526,11 +1529,9 @@ impl VerifiedSmu {
         let encoded = encode_core_margin_arg(ccd, 0, core_in_ccd, margin);
 
         let mut rsmu_args = [encoded, 0, 0, 0, 0, 0];
-        let rsmu_status = self.smu.send_command(
-            Mailbox::Rsmu,
-            cmd::RSMU_SET_DLDO_PSM_MARGIN,
-            &mut rsmu_args,
-        )?;
+        let rsmu_status =
+            self.smu
+                .send_command(Mailbox::Rsmu, cmd::RSMU_SET_DLDO_PSM_MARGIN, &mut rsmu_args)?;
         if rsmu_status != SmuStatus::Ok {
             return Err(format!(
                 "RSMU SetDldoPsmMargin (0x06) on core {} failed: {}",
@@ -1719,11 +1720,9 @@ impl VerifiedSmu {
         }
         let encoded = encode_all_core_margin_arg(margin);
         let mut args = [encoded, 0, 0, 0, 0, 0];
-        let status = self.smu.send_command(
-            Mailbox::Rsmu,
-            cmd::RSMU_SET_GFX_DLDO_PSM_MARGIN,
-            &mut args,
-        )?;
+        let status =
+            self.smu
+                .send_command(Mailbox::Rsmu, cmd::RSMU_SET_GFX_DLDO_PSM_MARGIN, &mut args)?;
         if status != SmuStatus::Ok {
             return Err(format!(
                 "RSMU SetGfxDldoPsmMargin (0x08) failed: {}",
@@ -1786,11 +1785,9 @@ impl VerifiedSmu {
             ));
         }
         let mut args = [scalar, 0, 0, 0, 0, 0];
-        let status = self.smu.send_command(
-            Mailbox::Rsmu,
-            cmd::RSMU_SET_FIT_LIMIT_SCALAR,
-            &mut args,
-        )?;
+        let status =
+            self.smu
+                .send_command(Mailbox::Rsmu, cmd::RSMU_SET_FIT_LIMIT_SCALAR, &mut args)?;
         if status != SmuStatus::Ok {
             return Err(format!(
                 "RSMU SetFITLimitScalar (0x5E) failed: {}",
@@ -2051,7 +2048,9 @@ pub fn apply_config_with_baseline(
                             // first and then per-core overrides. Use the all-core opcode ONLY when every
                             // core's effective value is identical and no core is transitioning to unset.
                             let uniform_opt = if unset_cores.is_empty() {
-                                cfg.uniform_effective_core_offset(mapping.len()).ok().flatten()
+                                cfg.uniform_effective_core_offset(mapping.len())
+                                    .ok()
+                                    .flatten()
                             } else {
                                 None
                             };
@@ -2088,10 +2087,9 @@ pub fn apply_config_with_baseline(
                                         {
                                             Some(base_margin) => {
                                                 did_per_core = true;
-                                                if let Err(e) = verified.set_core_co_margin(
-                                                    core_idx as u8,
-                                                    base_margin,
-                                                ) {
+                                                if let Err(e) = verified
+                                                    .set_core_co_margin(core_idx as u8, base_margin)
+                                                {
                                                     res.errors.push(format!(
                                                         "core_{} (restore baseline): {}",
                                                         core_idx, e
@@ -2151,8 +2149,7 @@ pub fn apply_config_with_baseline(
                                     .and_then(|m| m.first().copied())
                                 {
                                     Some(base_margin) => {
-                                        if let Err(e) =
-                                            verified.set_all_core_co_margin(base_margin)
+                                        if let Err(e) = verified.set_all_core_co_margin(base_margin)
                                         {
                                             res.errors.push(format!(
                                                 "curve_optimizer (restore baseline): {}",
@@ -2507,11 +2504,7 @@ pub(crate) mod test_support {
         fs::create_dir_all(&card_dev).unwrap();
         fs::write(card_dev.join("vendor"), "0x1002\n").unwrap();
         fs::write(card_dev.join("device"), "0x164e\n").unwrap();
-        fs::write(
-            card_dev.join("power_dpm_force_performance_level"),
-            "auto\n",
-        )
-        .unwrap();
+        fs::write(card_dev.join("power_dpm_force_performance_level"), "auto\n").unwrap();
         fs::write(card_dev.join("power_dpm_state"), "balanced\n").unwrap();
         fs::write(card_dev.join("gpu_busy_percent"), "5\n").unwrap();
 
@@ -2590,7 +2583,10 @@ mod tests {
         // and must issue ZERO RSMU/MP1 opcodes!
         let bad_root = unique_temp_dir("bad_codename");
         let bad_smu = populate_fake_sysfs(&bad_root, 8, 19);
-        let err = bad_smu.verify().err().expect("non-Raphael codename should fail");
+        let err = bad_smu
+            .verify()
+            .err()
+            .expect("non-Raphael codename should fail");
         assert!(err.contains("Safety gate"), "got: {}", err);
 
         let mut cfg_with_limits = CpuAdjustConfig::default();
@@ -2611,14 +2607,16 @@ mod tests {
 
         let bad_cfg_path = bad_root.join("config.toml");
         cfg_with_limits.save_to_path(&bad_cfg_path).unwrap();
-        let bad_state = Arc::new(Mutex::new(crate::server::DaemonSharedState::new_with_mtime(
-            bad_smu.clone(),
-            bad_cfg_path,
-            cfg_with_limits,
-            crate::server::file_mtime(&bad_root.join("config.toml")),
-            true,
-            None,
-        )));
+        let bad_state = Arc::new(Mutex::new(
+            crate::server::DaemonSharedState::new_with_mtime(
+                bad_smu.clone(),
+                bad_cfg_path,
+                cfg_with_limits,
+                crate::server::file_mtime(&bad_root.join("config.toml")),
+                true,
+                None,
+            ),
+        ));
         for _ in 0..3 {
             let snap = crate::server::DaemonSharedState::step_unlocked(&bad_state, false);
             assert!(
@@ -2650,15 +2648,22 @@ mod tests {
         // SMN register read via VerifiedSmu in temp dir
         let smn_file = smu.base_dir.join("smn");
         fs::write(&smn_file, 0x0005_0254u32.to_le_bytes()).unwrap();
-        assert_eq!(verified.read_smn_register(0x0005_0254).unwrap(), 0x0005_0254);
+        assert_eq!(
+            verified.read_smn_register(0x0005_0254).unwrap(),
+            0x0005_0254
+        );
 
         // Granite Ridge (codename 23 + cpu family 26) verifies cleanly, and mismatched
         // (codename 23, family 25) or (codename 20, family 26) are rejected by the safety gate.
         let gr_root = unique_temp_dir("granite_ridge_gate");
         let gr_smu = populate_fake_sysfs(&gr_root, 12, CODENAME_GRANITERIDGE);
-        let gr_verified = gr_smu.verify().expect("Granite Ridge (23, fam 26) should verify");
+        let gr_verified = gr_smu
+            .verify()
+            .expect("Granite Ridge (23, fam 26) should verify");
         assert_eq!(gr_verified.info().codename, CODENAME_GRANITERIDGE);
-        let gr_pm = gr_verified.read_pm_table().expect("Granite Ridge PM table should parse");
+        let gr_pm = gr_verified
+            .read_pm_table()
+            .expect("Granite Ridge PM table should parse");
         assert_eq!(gr_pm.pm_version, PM_TABLE_VERSION_GRANITE_RIDGE_2CCD);
         assert_eq!(gr_pm.ppt_limit_w, 162.0);
         assert_eq!(gr_pm.tdc_limit_a, 120.0);
@@ -2669,17 +2674,31 @@ mod tests {
             "processor\t: 0\ncpu family\t: 25\nmodel name\t: Mismatched Family\n",
         )
         .unwrap();
-        let mismatch_gr = gr_smu.verify().err().expect("(23, fam 25) must fail safety gate");
+        let mismatch_gr = gr_smu
+            .verify()
+            .err()
+            .expect("(23, fam 25) must fail safety gate");
         assert!(mismatch_gr.contains("Safety gate"), "got: {}", mismatch_gr);
 
-        fs::write(gr_smu.base_dir.join("codename"), format!("{}\n", CODENAME_RAPHAEL)).unwrap();
+        fs::write(
+            gr_smu.base_dir.join("codename"),
+            format!("{}\n", CODENAME_RAPHAEL),
+        )
+        .unwrap();
         fs::write(
             &gr_smu.cpuinfo_path,
             "processor\t: 0\ncpu family\t: 26\nmodel name\t: Mismatched Family\n",
         )
         .unwrap();
-        let mismatch_raph = gr_smu.verify().err().expect("(20, fam 26) must fail safety gate");
-        assert!(mismatch_raph.contains("Safety gate"), "got: {}", mismatch_raph);
+        let mismatch_raph = gr_smu
+            .verify()
+            .err()
+            .expect("(20, fam 26) must fail safety gate");
+        assert!(
+            mismatch_raph.contains("Safety gate"),
+            "got: {}",
+            mismatch_raph
+        );
     }
 
     #[test]
@@ -2817,9 +2836,15 @@ mod tests {
         assert!(res2.is_ok(), "errors: {:?}", res2.errors);
         let cmds = smu.recorded_commands();
         assert!(cmds.iter().any(|(_, op, _)| *op == cmd::RSMU_SET_TCTL_MAX));
-        assert!(!cmds.iter().any(|(_, op, _)| *op == cmd::RSMU_SET_PPT_FAST_LIMIT));
-        assert!(!cmds.iter().any(|(_, op, _)| *op == cmd::RSMU_SET_TDC_VDD_LIMIT));
-        assert!(!cmds.iter().any(|(_, op, _)| *op == cmd::RSMU_SET_EDC_VDD_LIMIT));
+        assert!(!cmds
+            .iter()
+            .any(|(_, op, _)| *op == cmd::RSMU_SET_PPT_FAST_LIMIT));
+        assert!(!cmds
+            .iter()
+            .any(|(_, op, _)| *op == cmd::RSMU_SET_TDC_VDD_LIMIT));
+        assert!(!cmds
+            .iter()
+            .any(|(_, op, _)| *op == cmd::RSMU_SET_EDC_VDD_LIMIT));
         assert_eq!(
             before_devices,
             snapshot_dir_files(&root.join("sys/devices")),
@@ -2844,11 +2869,7 @@ mod tests {
         let pol1 = smu.cpu_dir.join("cpufreq/policy1");
         fs::create_dir_all(&pol1).unwrap();
         fs::write(pol1.join("scaling_governor"), "performance\n").unwrap();
-        fs::write(
-            pol1.join("energy_performance_preference"),
-            "performance\n",
-        )
-        .unwrap();
+        fs::write(pol1.join("energy_performance_preference"), "performance\n").unwrap();
 
         // Attempting to set EPP to "balance_power" must fail BEFORE writing policy0!
         let err = set_amd_pstate_epp_at(&smu.cpu_dir, "balance_power").unwrap_err();
@@ -3055,7 +3076,9 @@ mod tests {
         for logical in 0..12 {
             assert!((parsed_gr2.core_power_w[logical] - (3.0 + logical as f32 * 0.1)).abs() < 1e-4);
             assert!((parsed_gr2.core_temp_c[logical] - (40.0 + logical as f32)).abs() < 1e-4);
-            assert!((parsed_gr2.core_clk_ghz[logical] - (5.0 + logical as f32 * 0.05)).abs() < 1e-4);
+            assert!(
+                (parsed_gr2.core_clk_ghz[logical] - (5.0 + logical as f32 * 0.05)).abs() < 1e-4
+            );
         }
         for empty in 12..16 {
             assert_eq!(parsed_gr2.core_power_w[empty], 0.0);
@@ -3153,7 +3176,8 @@ core_5 = -23
 core_6 = -12
 core_7 = -23
 ";
-        let (legacy_cfg, warnings) = CpuAdjustConfig::parse_toml_with_warnings(legacy_toml).unwrap();
+        let (legacy_cfg, warnings) =
+            CpuAdjustConfig::parse_toml_with_warnings(legacy_toml).unwrap();
         assert!(!warnings.is_empty());
         let expected_legacy = vec![-17, -23, -23, -23, -12, -23, -12, -23];
         for (i, &exp) in expected_legacy.iter().enumerate() {
@@ -3174,7 +3198,9 @@ core_7 = -23
         assert_eq!(res_2x6.readback_margins, Some(vec![-10; 12]));
 
         // 8. Daemon lock inode verification (`verify_still_linked`) when lock file is unlinked (#1, #12)
-        let lock_guard = smu.acquire_daemon_lock().expect("first lock should succeed");
+        let lock_guard = smu
+            .acquire_daemon_lock()
+            .expect("first lock should succeed");
         assert!(lock_guard.verify_still_linked());
         assert!(
             smu.acquire_daemon_lock().is_err(),
@@ -3231,7 +3257,8 @@ core_7 = -23
             cmds
         );
         assert!(
-            cmds.iter().any(|(_, op, _)| *op == RSMU_SET_DLDO_PSM_MARGIN),
+            cmds.iter()
+                .any(|(_, op, _)| *op == RSMU_SET_DLDO_PSM_MARGIN),
             "expected per-core RSMU_SET_DLDO_PSM_MARGIN (0x06) commands"
         );
 

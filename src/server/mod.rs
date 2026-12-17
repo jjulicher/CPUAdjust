@@ -834,8 +834,7 @@ impl DaemonSharedState {
         // Round 5 Fix 1 (finding #1) & Round 6 Fix 1: capture boot baseline BEFORE the first apply
         // when `/run/cpu-adjust/boot_baseline` and `/run/cpu-adjust/hw_touched` do not yet exist.
         // If `hw_touched` exists without a valid `boot_baseline`, treat baseline as unavailable.
-        let had_existing_baseline =
-            smu.boot_baseline_path.exists() || smu.hw_touched_path.exists();
+        let had_existing_baseline = smu.boot_baseline_path.exists() || smu.hw_touched_path.exists();
         let mut boot_baseline = None;
         let mut boot_baseline_checked = false;
         ensure_boot_baseline(
@@ -1103,10 +1102,9 @@ impl DaemonSharedState {
 
         let mut apply_errors = self.apply_errors.clone();
         if let Some(verr) = smu_verify_err {
-            if !apply_errors
-                .iter()
-                .any(|e| e.contains("SMU not verified") || e.contains("Unsafe to send SMU commands"))
-            {
+            if !apply_errors.iter().any(|e| {
+                e.contains("SMU not verified") || e.contains("Unsafe to send SMU commands")
+            }) {
                 apply_errors.push(verr);
             }
         }
@@ -1379,10 +1377,12 @@ impl DaemonSharedState {
                                         last_driver_loaded = smu.is_driver_loaded();
                                         did_apply_this_tick = true;
                                         if res.is_ok() {
-                                            limit_baseline =
-                                                AppliedLimitBaseline::capture_from_smu(&smu, &config);
+                                            limit_baseline = AppliedLimitBaseline::capture_from_smu(
+                                                &smu, &config,
+                                            );
                                             apply_status = "ok".to_string();
-                                            let mut warnings = limit_baseline.clamp_warnings.clone();
+                                            let mut warnings =
+                                                limit_baseline.clamp_warnings.clone();
                                             warnings.extend(res.warnings);
                                             apply_errors = warnings;
                                             retry_count = 0;
@@ -1551,7 +1551,10 @@ impl DaemonSharedState {
 
         // 4. Periodic drift correction owned by this single worker (Design Decision 2; Round 4 fixes #2, #3, #4, #5, #13, #14)
         let now_for_drift = now_ms();
-        let poll_interval_ms = config.poll_interval_secs.clamp(5, 86_400).saturating_mul(1000);
+        let poll_interval_ms = config
+            .poll_interval_secs
+            .clamp(5, 86_400)
+            .saturating_mul(1000);
         if from_daemon
             && !did_apply_this_tick
             && !config_parse_error
@@ -1747,10 +1750,9 @@ impl DaemonSharedState {
 
         let mut snap_apply_errors = apply_errors.clone();
         if let Some(verr) = smu_verify_err {
-            if !snap_apply_errors
-                .iter()
-                .any(|e| e.contains("SMU not verified") || e.contains("Unsafe to send SMU commands"))
-            {
+            if !snap_apply_errors.iter().any(|e| {
+                e.contains("SMU not verified") || e.contains("Unsafe to send SMU commands")
+            }) {
                 snap_apply_errors.push(verr);
             }
         }
@@ -2046,10 +2048,7 @@ impl BackendClient {
                         .unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 ListenerUidCheck::NonRootOwned { port, uid } => {
-                    let msg = format!(
-                        "port {} is held by a non-root process (uid {})",
-                        port, uid
-                    );
+                    let msg = format!("port {} is held by a non-root process (uid {})", port, uid);
                     *self
                         .last_untrusted_listener_error
                         .lock()
@@ -2158,7 +2157,11 @@ fn handle_client(mut stream: TcpStream, server_port: u16, state: Arc<Mutex<Daemo
     let peer_ip = match stream.peer_addr() {
         Ok(addr) => addr.ip(),
         Err(_) => {
-            send_json_error(&mut stream, "403 Forbidden", "Forbidden: unknown peer address");
+            send_json_error(
+                &mut stream,
+                "403 Forbidden",
+                "Forbidden: unknown peer address",
+            );
             return;
         }
     };
@@ -2183,10 +2186,7 @@ fn handle_client(mut stream: TcpStream, server_port: u16, state: Arc<Mutex<Daemo
             Ok(0) => break,
             Ok(n) => {
                 total_read += n;
-                if let Some(pos) = buf[..total_read]
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                {
+                if let Some(pos) = buf[..total_read].windows(4).position(|w| w == b"\r\n\r\n") {
                     header_end = Some(pos + 4);
                     break;
                 }
@@ -2293,9 +2293,7 @@ fn spawn_supervised_sampler(
                 let _ = DaemonSharedState::step_unlocked(&state_for_tick, true);
             }));
             if tick_res.is_err() {
-                eprintln!(
-                    "[cpu-adjust] Background sampler caught panic; restarting loop after 1s"
-                );
+                eprintln!("[cpu-adjust] Background sampler caught panic; restarting loop after 1s");
                 thread::sleep(Duration::from_millis(1000));
             }
         })
@@ -2564,13 +2562,10 @@ mod tests {
         assert!(is_trusted_request(lo4, port, Some("127.0.0.1:9999"), None).is_err());
 
         // Untrusted Origin header rejected
-        assert!(is_trusted_request(
-            lo4,
-            port,
-            Some("127.0.0.1:11988"),
-            Some("http://evil.com")
-        )
-        .is_err());
+        assert!(
+            is_trusted_request(lo4, port, Some("127.0.0.1:11988"), Some("http://evil.com"))
+                .is_err()
+        );
         assert!(is_trusted_request(
             lo4,
             port,
@@ -2592,15 +2587,9 @@ mod tests {
         cfg.save_to_path(&cfg_path).unwrap();
         let init_mtime = file_mtime(&cfg_path);
 
-        let handle = start_daemon_background_services(
-            "127.0.0.1:0",
-            smu,
-            &cfg_path,
-            cfg,
-            init_mtime,
-            None,
-        )
-        .expect("start_daemon_background_services");
+        let handle =
+            start_daemon_background_services("127.0.0.1:0", smu, &cfg_path, cfg, init_mtime, None)
+                .expect("start_daemon_background_services");
 
         let port = handle.wait_for_bound_port(Duration::from_secs(2));
         assert!(port > 0, "daemon HTTP listener should bind ephemeral port");
@@ -3488,8 +3477,10 @@ mod tests {
             );
             let cmds_on_unset = smu.recorded_commands();
             assert!(
-                !cmds_on_unset.iter().any(|(_, op, _)| *op == RSMU_SET_DLDO_PSM_MARGIN
-                    || *op == RSMU_SET_ALL_DLDO_PSM_MARGIN),
+                !cmds_on_unset
+                    .iter()
+                    .any(|(_, op, _)| *op == RSMU_SET_DLDO_PSM_MARGIN
+                        || *op == RSMU_SET_ALL_DLDO_PSM_MARGIN),
                 "no CO restore write may be sent when baseline is unavailable: {:?}",
                 cmds_on_unset
             );
@@ -3527,7 +3518,11 @@ mod tests {
             // Direct-apply unset (default config) using the shared apply_config helper
             let res = apply_config(&smu, &CpuAdjustConfig::default());
             assert!(res.is_ok(), "unexpected errors: {:?}", res.errors);
-            assert!(res.warnings.is_empty(), "unexpected warnings: {:?}", res.warnings);
+            assert!(
+                res.warnings.is_empty(),
+                "unexpected warnings: {:?}",
+                res.warnings
+            );
             assert_eq!(
                 smu.verify().unwrap().get_all_core_co_margins().unwrap(),
                 vec![0; 8],
@@ -3802,8 +3797,7 @@ mod tests {
                 "expected New CPU detected notice, got {:?}",
                 outcome.notice
             );
-            let expected =
-                CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
+            let expected = CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
             assert_eq!(outcome.config, expected);
             let on_disk = CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
             assert_eq!(on_disk, expected);
@@ -3833,10 +3827,12 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("New CPU detected"));
-            let expected =
-                CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
+            let expected = CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
             assert_eq!(outcome.config, expected);
-            assert_eq!(CpuAdjustConfig::load_from_path(&cfg_path).unwrap(), expected);
+            assert_eq!(
+                CpuAdjustConfig::load_from_path(&cfg_path).unwrap(),
+                expected
+            );
         }
 
         // 3. Legacy config (cpu_model = None) compatible with loaded CPU -> preserved & stamped.
@@ -3906,13 +3902,19 @@ mod tests {
                 snap.apply_errors
             );
             let (code, summary) = snap.apply_state_summary(snap.config_mtime_ms);
-            assert_eq!(code, "ok", "New CPU detected notice must keep status ok: {}", summary);
+            assert_eq!(
+                code, "ok",
+                "New CPU detected notice must keep status ok: {}",
+                summary
+            );
             assert!(summary.contains("New CPU detected"), "got: {}", summary);
 
-            let expected =
-                CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
+            let expected = CpuAdjustConfig::default_for_cpu("AMD Ryzen 9 9900X 12-Core Processor");
             assert_eq!(snap.config, expected);
-            assert_eq!(CpuAdjustConfig::load_from_path(&cfg_path).unwrap(), expected);
+            assert_eq!(
+                CpuAdjustConfig::load_from_path(&cfg_path).unwrap(),
+                expected
+            );
             let write_cmds: Vec<_> = smu_9900x
                 .recorded_commands()
                 .into_iter()

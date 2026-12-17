@@ -95,7 +95,10 @@ pub fn snapshot_to_json(snap: &SystemSnapshot) -> String {
     let pm_ver = snap.pm_table.as_ref().map(|p| p.pm_version).unwrap_or(0);
     s.push_str(&format!("\"pm_version\":\"0x{:08X}\",", pm_ver));
     s.push_str(&format!("\"num_cores\":{},", snap.cores.len()));
-    s.push_str(&format!("\"cpu_name\":\"{}\",", json_escape(&snap.cpu_name)));
+    s.push_str(&format!(
+        "\"cpu_name\":\"{}\",",
+        json_escape(&snap.cpu_name)
+    ));
     s.push_str(&format!(
         "\"board_name\":\"{}\",",
         json_escape(&snap.board_name)
@@ -407,10 +410,7 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
         snap.boot_baseline_co_available, snap.boot_baseline_limits_available
     ));
     for err in &snap.apply_errors {
-        out.push_str(&format!(
-            "apply_err={}\n",
-            err.replace(['\n', '\r'], " ")
-        ));
+        out.push_str(&format!("apply_err={}\n", err.replace(['\n', '\r'], " ")));
     }
     if let Some(ref info) = snap.smu_info {
         out.push_str(&format!(
@@ -440,29 +440,83 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
     }
     out.push_str(&format!(
         "board={}|{}|{}|{}|{}|{}|{}|{}|{}\n",
-        snap.board.tctl_c.map(|v| format!("{:.2}", v)).unwrap_or_default(),
-        snap.board.tccd1_c.map(|v| format!("{:.2}", v)).unwrap_or_default(),
-        snap.board.vcore_mv.map(|v| v.to_string()).unwrap_or_default(),
-        snap.board.vddnb_mv.map(|v| v.to_string()).unwrap_or_default(),
-        snap.board.vddgfx_mv.map(|v| v.to_string()).unwrap_or_default(),
-        snap.board.igpu_temp_c.map(|v| format!("{:.1}", v)).unwrap_or_default(),
-        snap.board.igpu_power_w.map(|v| format!("{:.2}", v)).unwrap_or_default(),
-        snap.board.igpu_sclk_mhz.map(|v| v.to_string()).unwrap_or_default(),
-        snap.board.nvme_temp_c.map(|v| format!("{:.1}", v)).unwrap_or_default(),
+        snap.board
+            .tctl_c
+            .map(|v| format!("{:.2}", v))
+            .unwrap_or_default(),
+        snap.board
+            .tccd1_c
+            .map(|v| format!("{:.2}", v))
+            .unwrap_or_default(),
+        snap.board
+            .vcore_mv
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.board
+            .vddnb_mv
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.board
+            .vddgfx_mv
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.board
+            .igpu_temp_c
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_default(),
+        snap.board
+            .igpu_power_w
+            .map(|v| format!("{:.2}", v))
+            .unwrap_or_default(),
+        snap.board
+            .igpu_sclk_mhz
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.board
+            .nvme_temp_c
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_default(),
     ));
     out.push_str(&format!(
         "smu_adv={}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
         snap.smu_adv.active,
-        snap.smu_adv.gfx_co_margin.map(|v| v.to_string()).unwrap_or_default(),
-        snap.smu_adv.pbo_scalar.map(|v| v.to_string()).unwrap_or_default(),
-        snap.smu_adv.tdc_soc_limit_a.map(|v| v.to_string()).unwrap_or_default(),
-        snap.smu_adv.edc_soc_limit_a.map(|v| v.to_string()).unwrap_or_default(),
-        snap.smu_adv.prochot_ramp_ms.map(|v| v.to_string()).unwrap_or_default(),
+        snap.smu_adv
+            .gfx_co_margin
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.smu_adv
+            .pbo_scalar
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.smu_adv
+            .tdc_soc_limit_a
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.smu_adv
+            .edc_soc_limit_a
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.smu_adv
+            .prochot_ramp_ms
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
         snap.smu_adv.coupled_mode,
-        snap.smu_adv.fclk_mhz.map(|v| format!("{:.1}", v)).unwrap_or_default(),
-        snap.smu_adv.uclk_mhz.map(|v| format!("{:.1}", v)).unwrap_or_default(),
-        snap.smu_adv.mclk_mhz.map(|v| format!("{:.1}", v)).unwrap_or_default(),
-        snap.smu_adv.vddcr_soc_v.map(|v| format!("{:.4}", v)).unwrap_or_default(),
+        snap.smu_adv
+            .fclk_mhz
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_default(),
+        snap.smu_adv
+            .uclk_mhz
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_default(),
+        snap.smu_adv
+            .mclk_mhz
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_default(),
+        snap.smu_adv
+            .vddcr_soc_v
+            .map(|v| format!("{:.4}", v))
+            .unwrap_or_default(),
     ));
     out.push_str(&format!(
         "pstate={}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
@@ -470,8 +524,14 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
         snap.pstate.status,
         snap.pstate.scaling_driver,
         snap.pstate.prefcore,
-        snap.pstate.dynamic_epp.map(|v| v.to_string()).unwrap_or_default(),
-        snap.pstate.boost_enabled.map(|v| v.to_string()).unwrap_or_default(),
+        snap.pstate
+            .dynamic_epp
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.pstate
+            .boost_enabled
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
         snap.pstate.scaling_governor,
         snap.pstate.epp,
         snap.pstate.scaling_min_freq_mhz,
@@ -488,15 +548,42 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
         snap.igpu.dpm_level,
         snap.igpu.power_dpm_state,
         snap.igpu.sclk_dpm_summary.replace('|', "/"),
-        snap.igpu.gpu_busy_pct.map(|v| v.to_string()).unwrap_or_default(),
-        snap.igpu.sclk_mhz.map(|v| v.to_string()).unwrap_or_default(),
-        snap.igpu.temp_c.map(|v| format!("{:.1}", v)).unwrap_or_default(),
-        snap.igpu.power_w.map(|v| format!("{:.2}", v)).unwrap_or_default(),
-        snap.igpu.vddgfx_mv.map(|v| v.to_string()).unwrap_or_default(),
-        snap.igpu.vram_used_mb.map(|v| v.to_string()).unwrap_or_default(),
-        snap.igpu.vram_total_mb.map(|v| v.to_string()).unwrap_or_default(),
-        snap.igpu.gtt_used_mb.map(|v| v.to_string()).unwrap_or_default(),
-        snap.igpu.gtt_total_mb.map(|v| v.to_string()).unwrap_or_default(),
+        snap.igpu
+            .gpu_busy_pct
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.igpu
+            .sclk_mhz
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.igpu
+            .temp_c
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_default(),
+        snap.igpu
+            .power_w
+            .map(|v| format!("{:.2}", v))
+            .unwrap_or_default(),
+        snap.igpu
+            .vddgfx_mv
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.igpu
+            .vram_used_mb
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.igpu
+            .vram_total_mb
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.igpu
+            .gtt_used_mb
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.igpu
+            .gtt_total_mb
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
     ));
     for (label, rpm) in &snap.board.fans_rpm {
         out.push_str(&format!("fan={}|{}\n", label, rpm));
@@ -533,19 +620,49 @@ pub fn snapshot_to_kv(snap: &SystemSnapshot) -> String {
         snap.config.edc_limit_a.unwrap_or(0),
         snap.config.poll_interval_secs,
         offsets_csv,
-        snap.config.gfx_co_margin.map(|v| v.to_string()).unwrap_or_default(),
-        snap.config.tdc_soc_limit_a.map(|v| v.to_string()).unwrap_or_default(),
-        snap.config.edc_soc_limit_a.map(|v| v.to_string()).unwrap_or_default(),
-        snap.config.pbo_scalar.map(|v| v.to_string()).unwrap_or_default(),
-        snap.config.prochot_ramp_ms.map(|v| v.to_string()).unwrap_or_default(),
+        snap.config
+            .gfx_co_margin
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.config
+            .tdc_soc_limit_a
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.config
+            .edc_soc_limit_a
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.config
+            .pbo_scalar
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.config
+            .prochot_ramp_ms
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
         snap.config.pstate_epp.as_deref().unwrap_or(""),
         snap.config.pstate_governor.as_deref().unwrap_or(""),
-        snap.config.scaling_min_freq_mhz.map(|v| v.to_string()).unwrap_or_default(),
-        snap.config.scaling_max_freq_mhz.map(|v| v.to_string()).unwrap_or_default(),
-        snap.config.cpu_boost.map(|v| v.to_string()).unwrap_or_default(),
-        snap.config.dynamic_epp.map(|v| v.to_string()).unwrap_or_default(),
+        snap.config
+            .scaling_min_freq_mhz
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.config
+            .scaling_max_freq_mhz
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.config
+            .cpu_boost
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        snap.config
+            .dynamic_epp
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
         snap.config.igpu_dpm_level.as_deref().unwrap_or(""),
-        snap.config.all_core_offset.map(|v| v.to_string()).unwrap_or_default(),
+        snap.config
+            .all_core_offset
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
         sparse_csv,
     ));
     for c in &snap.cores {
@@ -662,10 +779,14 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
                 }
             }
             "pm_pkg" => {
-                let p: Vec<f32> = v.split('|').map(|s| s.parse::<f32>().unwrap_or(0.0)).collect();
+                let p: Vec<f32> = v
+                    .split('|')
+                    .map(|s| s.parse::<f32>().unwrap_or(0.0))
+                    .collect();
                 if p.len() >= 14 {
                     pm_table = Some(PmTableTelemetry {
-                        pm_version: pm_version_override.unwrap_or(crate::smu::PM_TABLE_VERSION_RAPHAEL),
+                        pm_version: pm_version_override
+                            .unwrap_or(crate::smu::PM_TABLE_VERSION_RAPHAEL),
                         ppt_limit_w: p[0],
                         ppt_value_w: p[1],
                         tdc_limit_a: p[2],
@@ -836,7 +957,9 @@ pub fn parse_kv_to_snapshot(text: &str) -> Result<SystemSnapshot, String> {
                     config.sparse_core_offsets.clear();
                     for entry in p[19].split(',').filter(|s| !s.is_empty()) {
                         if let Some((idx_s, val_s)) = entry.split_once(':') {
-                            if let (Ok(idx), Ok(val)) = (idx_s.parse::<usize>(), val_s.parse::<i16>()) {
+                            if let (Ok(idx), Ok(val)) =
+                                (idx_s.parse::<usize>(), val_s.parse::<i16>())
+                            {
                                 config.sparse_core_offsets.insert(idx, val);
                             }
                         }

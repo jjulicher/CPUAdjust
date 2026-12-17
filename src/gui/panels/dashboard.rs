@@ -134,7 +134,14 @@ impl NativeGuiState {
                     0x7F1D1D,
                     bdr,
                 );
-                fb.draw_line_width(x0, map_y(p0.tccd1_c), x1, map_y(p1.tccd1_c), COL_ROSE, line_w);
+                fb.draw_line_width(
+                    x0,
+                    map_y(p0.tccd1_c),
+                    x1,
+                    map_y(p1.tccd1_c),
+                    COL_ROSE,
+                    line_w,
+                );
                 fb.draw_line_width(x0, map_y(p0.ppt_w), x1, map_y(p1.ppt_w), COL_CYAN, line_w);
                 fb.draw_line_width(
                     x0,
@@ -144,7 +151,14 @@ impl NativeGuiState {
                     COL_EMERALD,
                     line_w,
                 );
-                fb.draw_line_width(x0, map_y(p0.tctl_c), x1, map_y(p1.tctl_c), COL_AMBER, line_w);
+                fb.draw_line_width(
+                    x0,
+                    map_y(p0.tctl_c),
+                    x1,
+                    map_y(p1.tctl_c),
+                    COL_AMBER,
+                    line_w,
+                );
             }
         }
     }
@@ -170,7 +184,11 @@ impl NativeGuiState {
 
         let per_core_ok = self.per_core_co_supported();
         let cppc_col = if per_core_ok { COL_GOLD } else { COL_BORDER };
-        let cppc_tcol = if per_core_ok { COL_GOLD } else { COL_TEXT_MUTED };
+        let cppc_tcol = if per_core_ok {
+            COL_GOLD
+        } else {
+            COL_TEXT_MUTED
+        };
         self.draw_button_scaled(
             fb,
             x + w - sc(258),
@@ -257,8 +275,16 @@ impl NativeGuiState {
             &all_co_lbl,
             fpx(12.5).min(row_cap(17.0)),
             COL_BG_CARD_ALT,
-            if self.staged_co_set { COL_PURPLE } else { COL_BORDER },
-            if self.staged_co_set { COL_PURPLE } else { COL_TEXT_MUTED },
+            if self.staged_co_set {
+                COL_PURPLE
+            } else {
+                COL_BORDER
+            },
+            if self.staged_co_set {
+                COL_PURPLE
+            } else {
+                COL_TEXT_MUTED
+            },
             s,
             UiAction::ToggleCo,
         );

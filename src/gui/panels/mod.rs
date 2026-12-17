@@ -436,7 +436,9 @@ impl NativeGuiState {
             let sync_pad = sc(8).max(4);
             let sync_max_tw = (sync_w - 2 * sync_pad).max(10);
             let sync_fpx = fpx(12.5).min(row_cap(17.5));
-            let sw_txt = fb.measure_text_px(sync_txt, sync_fpx, true, false).min(sync_max_tw);
+            let sw_txt = fb
+                .measure_text_px(sync_txt, sync_fpx, true, false)
+                .min(sync_max_tw);
             fb.draw_text_fit(
                 sync_x + (sync_w - sw_txt) / 2,
                 sc(27),

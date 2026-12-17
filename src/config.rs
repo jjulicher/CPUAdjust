@@ -417,11 +417,7 @@ fn is_quoted(val: &str) -> bool {
 }
 
 fn is_safe_key_ident(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 32
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    !key.is_empty() && key.len() <= 32 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn parse_optional_u32(key: &str, line_num: usize, val: &str) -> Result<Option<u32>, String> {
@@ -914,10 +910,7 @@ impl CpuAdjustConfig {
                         .strip_prefix('[')
                         .and_then(|s| s.strip_suffix(']'))
                         .ok_or_else(|| {
-                            format!(
-                                "Line {}: 'core_offsets' must be an array '[...]'",
-                                line_num
-                            )
+                            format!("Line {}: 'core_offsets' must be an array '[...]'", line_num)
                         })?;
                     let mut parsed_offsets = Vec::new();
                     if !inner.trim().is_empty() {
@@ -1078,10 +1071,15 @@ impl CpuAdjustConfig {
             Some(e) => out.push_str(&format!("edc_limit_a = {}\n", e)),
             None => out.push_str("# edc_limit_a = 170\n"),
         }
-        out.push_str(&format!("poll_interval_secs = {}\n\n", self.poll_interval_secs));
+        out.push_str(&format!(
+            "poll_interval_secs = {}\n\n",
+            self.poll_interval_secs
+        ));
 
         out.push_str("[curve_optimizer]\n");
-        out.push_str("# Curve Optimizer offsets (counts, ~3-5mV per count; negative = undervolt)\n");
+        out.push_str(
+            "# Curve Optimizer offsets (counts, ~3-5mV per count; negative = undervolt)\n",
+        );
         match self.all_core_offset {
             Some(v) => out.push_str(&format!("all_core_offset = {}\n", v)),
             None => out.push_str("# all_core_offset = -10\n"),
@@ -1385,7 +1383,8 @@ impl CpuAdjustConfig {
         };
         if !parent.exists() {
             fs::create_dir_all(parent).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(13) {
+                if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(13)
+                {
                     config_permission_hint(path)
                 } else {
                     format!("Failed to create directory {}: {}", parent.display(), e)
@@ -1442,7 +1441,9 @@ impl CpuAdjustConfig {
                 .mode(0o660)
                 .open(&tmp_path)
                 .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(13) {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(13)
+                    {
                         config_permission_hint(path)
                     } else {
                         format!(
@@ -1459,7 +1460,8 @@ impl CpuAdjustConfig {
             .create_new(true)
             .open(&tmp_path)
             .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(13) {
+                if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(13)
+                {
                     config_permission_hint(path)
                 } else {
                     format!(
@@ -1515,7 +1517,8 @@ impl CpuAdjustConfig {
             })?;
             drop(tmp_file);
             fs::rename(&tmp_path, path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(13) {
+                if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(13)
+                {
                     config_permission_hint(path)
                 } else {
                     format!(
@@ -1578,7 +1581,11 @@ impl CpuAdjustConfig {
                         format!("Failed to write config file {}: {}", path.display(), e)
                     })?;
                     file.set_len(content.len() as u64).map_err(|e| {
-                        format!("Failed to set length on config file {}: {}", path.display(), e)
+                        format!(
+                            "Failed to set length on config file {}: {}",
+                            path.display(),
+                            e
+                        )
                     })?;
                     file.sync_all().map_err(|e| {
                         format!("Failed to fsync config file {}: {}", path.display(), e)
@@ -1589,7 +1596,10 @@ impl CpuAdjustConfig {
                     "Refusing to write config {}: path is a symlink",
                     path.display()
                 )),
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(13) => {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(13) =>
+                {
                     Err(config_permission_hint(path))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1649,7 +1659,11 @@ impl CpuAdjustConfig {
                         format!("Failed to write config file {}: {}", path.display(), e)
                     })?;
                     file.set_len(serialized.len() as u64).map_err(|e| {
-                        format!("Failed to set length on config file {}: {}", path.display(), e)
+                        format!(
+                            "Failed to set length on config file {}: {}",
+                            path.display(),
+                            e
+                        )
                     })?;
                     file.sync_all().map_err(|e| {
                         format!("Failed to fsync config file {}: {}", path.display(), e)
@@ -1660,7 +1674,10 @@ impl CpuAdjustConfig {
                     "Refusing to update config {}: path is a symlink",
                     path.display()
                 )),
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(13) => {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(13) =>
+                {
                     Err(config_permission_hint(path))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1868,11 +1885,16 @@ impl CpuAdjustConfig {
                     })?;
                     Ok(cfg)
                 }
-                Err(e) if e.raw_os_error() == Some(ELOOP) => Err(ConfigUpdateError::Other(format!(
-                    "Refusing to update config {}: path is a symlink",
-                    path.display()
-                ))),
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(13) => {
+                Err(e) if e.raw_os_error() == Some(ELOOP) => {
+                    Err(ConfigUpdateError::Other(format!(
+                        "Refusing to update config {}: path is a symlink",
+                        path.display()
+                    )))
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(13) =>
+                {
                     Err(ConfigUpdateError::Other(config_permission_hint(path)))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2050,8 +2072,8 @@ mod tests {
 
         let serialized_default = cfg.to_toml_string();
         assert!(!serialized_default.contains("\ncore_0 ="));
-        let roundtripped_default =
-            CpuAdjustConfig::parse_toml(&serialized_default).expect("serialized default should parse");
+        let roundtripped_default = CpuAdjustConfig::parse_toml(&serialized_default)
+            .expect("serialized default should parse");
         assert_eq!(roundtripped_default, cfg);
     }
 
@@ -2093,8 +2115,14 @@ mod tests {
                 let mut c = full.clone();
                 c.$field = None;
                 let toml = c.to_toml_string();
-                let reparsed = CpuAdjustConfig::parse_toml(&toml).expect("should parse with field None");
-                assert_eq!(reparsed.$field, None, "Field {} failed None round-trip", stringify!($field));
+                let reparsed =
+                    CpuAdjustConfig::parse_toml(&toml).expect("should parse with field None");
+                assert_eq!(
+                    reparsed.$field,
+                    None,
+                    "Field {} failed None round-trip",
+                    stringify!($field)
+                );
                 assert_eq!(reparsed, c);
             }};
         }
@@ -2120,7 +2148,8 @@ mod tests {
 
         full.core_offsets.clear();
         let toml = full.to_toml_string();
-        let reparsed = CpuAdjustConfig::parse_toml(&toml).expect("empty core_offsets should round-trip");
+        let reparsed =
+            CpuAdjustConfig::parse_toml(&toml).expect("empty core_offsets should round-trip");
         assert!(reparsed.core_offsets.is_empty());
         assert_eq!(reparsed, full);
     }
@@ -2128,16 +2157,32 @@ mod tests {
     #[test]
     fn test_range_validation_and_governor_epp_conflict() {
         let err = CpuAdjustConfig::parse_toml("tctl_max_c = 100").unwrap_err();
-        assert!(err.contains("tctl_max_c") && err.contains("45..=95"), "got: {}", err);
+        assert!(
+            err.contains("tctl_max_c") && err.contains("45..=95"),
+            "got: {}",
+            err
+        );
 
         let err = CpuAdjustConfig::parse_toml("ppt_limit_w = 500").unwrap_err();
-        assert!(err.contains("ppt_limit_w") && err.contains("35..=230"), "got: {}", err);
+        assert!(
+            err.contains("ppt_limit_w") && err.contains("35..=230"),
+            "got: {}",
+            err
+        );
 
         let err = CpuAdjustConfig::parse_toml("core_offsets = [-10, -60]").unwrap_err();
-        assert!(err.contains("core_offsets[1]") && err.contains("-50..=10"), "got: {}", err);
+        assert!(
+            err.contains("core_offsets[1]") && err.contains("-50..=10"),
+            "got: {}",
+            err
+        );
 
         let err = CpuAdjustConfig::parse_toml("pbo_scalar = 15").unwrap_err();
-        assert!(err.contains("pbo_scalar") && err.contains("1..=10"), "got: {}", err);
+        assert!(
+            err.contains("pbo_scalar") && err.contains("1..=10"),
+            "got: {}",
+            err
+        );
 
         let err = CpuAdjustConfig::parse_toml(
             "pstate_governor = \"performance\"\npstate_epp = \"balance_power\"",
@@ -2149,10 +2194,9 @@ mod tests {
             err
         );
 
-        let err = CpuAdjustConfig::parse_toml(
-            "scaling_min_freq_mhz = 5000\nscaling_max_freq_mhz = 4000",
-        )
-        .unwrap_err();
+        let err =
+            CpuAdjustConfig::parse_toml("scaling_min_freq_mhz = 5000\nscaling_max_freq_mhz = 4000")
+                .unwrap_err();
         assert!(err.contains("scaling_min_freq_mhz"), "got: {}", err);
     }
 
@@ -2160,7 +2204,11 @@ mod tests {
     fn test_quoted_numbers_rejected_and_comments_in_strings_handled() {
         let err = CpuAdjustConfig::parse_toml("tctl_max_c = \"90\"").unwrap_err();
         assert!(err.contains("unquoted integer"), "got: {}", err);
-        assert!(!err.contains("\"90\""), "error must not echo value: {}", err);
+        assert!(
+            !err.contains("\"90\""),
+            "error must not echo value: {}",
+            err
+        );
 
         let err = CpuAdjustConfig::parse_toml("core_offsets = [\"-10\", -10]").unwrap_err();
         assert!(err.contains("unquoted integer"), "got: {}", err);
@@ -2368,7 +2416,11 @@ core_3 = -30
             Ok(())
         })
         .unwrap_err();
-        assert!(update_empty_err.contains("--force"), "got: {}", update_empty_err);
+        assert!(
+            update_empty_err.contains("--force"),
+            "got: {}",
+            update_empty_err
+        );
 
         // Corrupt/unparseable config can be recovered via overwrite_file_forced
         fs::write(&empty_path, "ppt_limit_w = 99999\n").unwrap();
@@ -2563,11 +2615,7 @@ core_3 = -30
 
         // Case 2: The user isn't a member (not in the member list and primary gid != group gid) ->
         // "Permission denied writing <path>. Add yourself: sudo usermod -aG cpu-adjust <user>, then log out and back in."
-        fs::write(
-            &group_path,
-            "root:x:0:\ncpu-adjust:x:998:alice,bob\n",
-        )
-        .unwrap();
+        fs::write(&group_path, "root:x:0:\ncpu-adjust:x:998:alice,bob\n").unwrap();
         let hint2 = config_permission_hint_from(&cfg_path, &group_path, &passwd_path, &status_path);
         assert_eq!(
             hint2,
@@ -2598,11 +2646,7 @@ core_3 = -30
         assert!(banner3.starts_with("Log out and back in"));
 
         // Case 3b: User is a member via primary gid in /etc/passwd but process lacks the gid
-        fs::write(
-            &group_path,
-            "root:x:0:\ncpu-adjust:x:998:\n",
-        )
-        .unwrap();
+        fs::write(&group_path, "root:x:0:\ncpu-adjust:x:998:\n").unwrap();
         fs::write(
             &passwd_path,
             format!(
@@ -2611,7 +2655,8 @@ core_3 = -30
             ),
         )
         .unwrap();
-        let hint3b = config_permission_hint_from(&cfg_path, &group_path, &passwd_path, &status_path);
+        let hint3b =
+            config_permission_hint_from(&cfg_path, &group_path, &passwd_path, &status_path);
         assert_eq!(
             hint3b,
             "You're in the 'cpu-adjust' group, but this session started before you were added. Log out and back in (or restart the app with: sg cpu-adjust -c 'cpu-adjust gui')."
@@ -2638,7 +2683,8 @@ core_3 = -30
             "Gid:\t998\t998\t998\t998\nGroups:\t1000 4 24\n",
         )
         .unwrap();
-        let hint4b = config_permission_hint_from(&cfg_path, &group_path, &passwd_path, &status_path);
+        let hint4b =
+            config_permission_hint_from(&cfg_path, &group_path, &passwd_path, &status_path);
         assert_eq!(
             hint4b,
             "Permission denied writing /etc/cpu-adjust/config.toml: check the file is root:cpu-adjust mode 0660 (re-run sudo ./scripts/install.sh)."
@@ -2646,7 +2692,8 @@ core_3 = -30
 
         // Fallback: missing / unreadable files never panic
         let non_existent = dir.join("does_not_exist");
-        let fallback = config_permission_hint_from(&cfg_path, &non_existent, &non_existent, &non_existent);
+        let fallback =
+            config_permission_hint_from(&cfg_path, &non_existent, &non_existent, &non_existent);
         assert_eq!(
             fallback,
             "Permission denied writing /etc/cpu-adjust/config.toml. Run: sudo ./scripts/install.sh"
@@ -2660,6 +2707,9 @@ core_3 = -30
             &status_path,
             99999,
         );
-        assert!(hint_explicit.contains("Permission denied writing") || hint_explicit.contains("cpu-adjust"));
+        assert!(
+            hint_explicit.contains("Permission denied writing")
+                || hint_explicit.contains("cpu-adjust")
+        );
     }
 }

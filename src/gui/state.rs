@@ -8,9 +8,7 @@ use crate::config::{
 use crate::server::{file_mtime_ms, paths_match, SystemSnapshot};
 use crate::smu::validate_config_topology;
 
-use super::canvas::{
-    Framebuffer, BASE_WIN_H, BASE_WIN_W, COL_BG_INPUT, COL_BORDER, COL_TEXT_MAIN,
-};
+use super::canvas::{Framebuffer, BASE_WIN_H, BASE_WIN_W, COL_BG_INPUT, COL_BORDER, COL_TEXT_MAIN};
 
 #[inline]
 pub fn safe_clamp_i32(val: i32, bound_a: i32, bound_b: i32) -> i32 {
@@ -156,7 +154,10 @@ pub struct NativeGuiState {
 }
 
 impl NativeGuiState {
-    fn resolve_seed_config(snap: &SystemSnapshot, config_path: &std::path::Path) -> CpuAdjustConfig {
+    fn resolve_seed_config(
+        snap: &SystemSnapshot,
+        config_path: &std::path::Path,
+    ) -> CpuAdjustConfig {
         if snap.from_daemon && !paths_match(&snap.config_path, config_path) {
             if config_path.exists() {
                 if let Ok(local_cfg) = CpuAdjustConfig::load_from_path(config_path) {
@@ -536,13 +537,7 @@ impl NativeGuiState {
         let knob_y = y + (h - knob_h) / 2;
         let knob_x = safe_clamp_i32(x + fill_w - knob_w / 2, x, (x + w - knob_w).max(x));
         fb.fill_rect(knob_x, knob_y, knob_w, knob_h, COL_TEXT_MAIN);
-        self.regions.push(ClickRegion {
-            x,
-            y,
-            w,
-            h,
-            action,
-        });
+        self.regions.push(ClickRegion { x, y, w, h, action });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -575,13 +570,7 @@ impl NativeGuiState {
         let tx = x + ((w - text_w) / 2).max(pad);
         let ty = y + ((h as f64 - eff_px) / 2.0).round() as i32;
         fb.draw_text_fit(tx, ty, max_tw, label, text_col, eff_px, 8.5, true, false);
-        self.regions.push(ClickRegion {
-            x,
-            y,
-            w,
-            h,
-            action,
-        });
+        self.regions.push(ClickRegion { x, y, w, h, action });
     }
 
     pub fn apply_slider_drag(&mut self, action: UiAction, mouse_x: i32, sx: i32, sw: i32) {
@@ -668,8 +657,8 @@ impl NativeGuiState {
                 } else {
                     5500.max(hw_min)
                 };
-                let v = ((hw_min as f32 + ratio * (hw_max - hw_min) as f32) / 25.0).round() as u32
-                    * 25;
+                let v =
+                    ((hw_min as f32 + ratio * (hw_max - hw_min) as f32) / 25.0).round() as u32 * 25;
                 let max_cap = self.staged_max_freq_mhz.unwrap_or(hw_max);
                 self.staged_min_freq_mhz = Some(safe_clamp_u32(v, hw_min, max_cap));
                 self.dirty.min_freq = true;
@@ -682,8 +671,8 @@ impl NativeGuiState {
                 } else {
                     5500.max(hw_min)
                 };
-                let v = ((hw_min as f32 + ratio * (hw_max - hw_min) as f32) / 25.0).round() as u32
-                    * 25;
+                let v =
+                    ((hw_min as f32 + ratio * (hw_max - hw_min) as f32) / 25.0).round() as u32 * 25;
                 let min_floor = self.staged_min_freq_mhz.unwrap_or(hw_min);
                 self.staged_max_freq_mhz = Some(safe_clamp_u32(v, min_floor, hw_max));
                 self.dirty.max_freq = true;
@@ -1496,7 +1485,9 @@ impl NativeGuiState {
             return false;
         };
         match reg.action {
-            UiAction::CoreSlider(idx) | UiAction::StepCore(idx, _) | UiAction::ToggleCoreCo(idx) => {
+            UiAction::CoreSlider(idx)
+            | UiAction::StepCore(idx, _)
+            | UiAction::ToggleCoreCo(idx) => {
                 if !self.per_core_co_supported() {
                     self.set_all_core_only_notice();
                     return false;

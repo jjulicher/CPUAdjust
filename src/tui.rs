@@ -4,9 +4,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::config::{config_permission_hint, ConfigUpdateError, CpuAdjustConfig};
-use crate::server::{
-    file_mtime_ms, paths_match, BackendClient, SystemSnapshot, DEFAULT_HTTP_ADDR,
-};
+use crate::server::{file_mtime_ms, paths_match, BackendClient, SystemSnapshot, DEFAULT_HTTP_ADDR};
 use crate::smu::{
     apply_config, is_effective_root, validate_config_topology, DirectApplyLockOutcome, RyzenSmu,
 };
@@ -107,8 +105,7 @@ fn seed_staged_from_config(
 }
 
 pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
-    let addr =
-        std::env::var("CPU_ADJUST_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
+    let addr = std::env::var("CPU_ADJUST_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
     let client = BackendClient::new(&addr, smu.clone(), config_path);
     let _guard = RawTermGuard::new();
 
@@ -191,11 +188,7 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
             .or_else(|| snap.pm_table.as_ref().map(|p| p.tctl_value_c))
             .unwrap_or(0.0);
         let tccd1 = snap.board.tccd1_c.unwrap_or(tctl);
-        let ppt = snap
-            .pm_table
-            .as_ref()
-            .map(|p| p.ppt_value_w)
-            .unwrap_or(0.0);
+        let ppt = snap.pm_table.as_ref().map(|p| p.ppt_value_w).unwrap_or(0.0);
         let vcore = snap
             .pm_table
             .as_ref()
@@ -348,11 +341,7 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                         // Design Decision 9 (#14, #38) & Fix 8 (#9): editing one core only touches that core,
                         // and preserves `co_reset_to_bios` if the user previously reset all CO to BIOS.
                         let cur = staged_co[selected_row]
-                            .or_else(|| {
-                                snap.cores
-                                    .get(selected_row)
-                                    .and_then(|c| c.live_co_opt)
-                            })
+                            .or_else(|| snap.cores.get(selected_row).and_then(|c| c.live_co_opt))
                             .unwrap_or(0);
                         staged_co[selected_row] = Some((cur - 1).clamp(-50, 10));
                         dirty_cores.insert(selected_row);
@@ -382,11 +371,7 @@ pub fn run_tui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                 b"+" | b"=" | [27, b'[', b'C'] => {
                     if selected_row < num_cores {
                         let cur = staged_co[selected_row]
-                            .or_else(|| {
-                                snap.cores
-                                    .get(selected_row)
-                                    .and_then(|c| c.live_co_opt)
-                            })
+                            .or_else(|| snap.cores.get(selected_row).and_then(|c| c.live_co_opt))
                             .unwrap_or(0);
                         staged_co[selected_row] = Some((cur + 1).clamp(-50, 10));
                         dirty_cores.insert(selected_row);

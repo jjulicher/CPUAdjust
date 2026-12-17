@@ -176,7 +176,11 @@ impl NativeGuiState {
             box_btn_fpx,
             COL_BG_CARD,
             if dpm_unset { COL_PURPLE } else { COL_BORDER },
-            if dpm_unset { COL_PURPLE } else { COL_TEXT_MUTED },
+            if dpm_unset {
+                COL_PURPLE
+            } else {
+                COL_TEXT_MUTED
+            },
             s,
             UiAction::ResetIgpuDpm,
         );

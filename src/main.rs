@@ -432,12 +432,11 @@ fn cmd_status(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
     println!("{}", "-".repeat(76));
     let local_cfg_opt = local_cfg_res.and_then(|r| r.ok());
     for c in &snap.cores {
-        let tier_suffix =
-            if c.tier == "Gold #1" || c.tier == "Silver #3" || c.tier == "Silver" {
-                format!(" ({})", c.tier)
-            } else {
-                String::new()
-            };
+        let tier_suffix = if c.tier == "Gold #1" || c.tier == "Silver #3" || c.tier == "Silver" {
+            format!(" ({})", c.tier)
+        } else {
+            String::new()
+        };
         let live_str = c
             .live_co_opt
             .map(|v| format!("{:+}", v))
@@ -535,7 +534,12 @@ fn cmd_daemon(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                             config_path.display(),
                             topo_err
                         );
-                        (CpuAdjustConfig::default(), effective_mtime, Some(topo_err), None)
+                        (
+                            CpuAdjustConfig::default(),
+                            effective_mtime,
+                            Some(topo_err),
+                            None,
+                        )
                     } else {
                         (outcome.config, effective_mtime, None, outcome.notice)
                     }
@@ -543,7 +547,10 @@ fn cmd_daemon(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                 Err(ConfigLoadError::Transient(msg)) => {
                     // Transient read/empty error at startup: do not consume mtime and do not set config_parse_error
                     // so the background apply worker retries on the next 1s tick (#1, #16, #22).
-                    eprintln!("[cpu-adjust] Transient config read warning at startup: {}", msg);
+                    eprintln!(
+                        "[cpu-adjust] Transient config read warning at startup: {}",
+                        msg
+                    );
                     (CpuAdjustConfig::default(), None, None, None)
                 }
                 Err(ConfigLoadError::InvalidFile(e) | ConfigLoadError::ParseOrValidate(e)) => {
@@ -712,7 +719,9 @@ fn run() -> Result<(), String> {
                 let cpu_model = smu.cpu_model_name();
                 let cfg = CpuAdjustConfig::overwrite_file_forced(&config_path, |c| {
                     c.cpu_model = Some(cpu_model);
-                    desc = c.apply_preset_from_sysfs(&preset_ref, &cpu_dir)?.to_string();
+                    desc = c
+                        .apply_preset_from_sysfs(&preset_ref, &cpu_dir)?
+                        .to_string();
                     validate_config_topology(c, &cpu_dir)?;
                     Ok(())
                 })?;
@@ -1174,7 +1183,11 @@ mod tests {
         .is_err());
 
         assert!(ensure_exact_args(
-            &["set-temp".to_string(), "85".to_string(), "extra".to_string()],
+            &[
+                "set-temp".to_string(),
+                "85".to_string(),
+                "extra".to_string()
+            ],
             2,
             "cpu-adjust set-temp <temp_c>"
         )

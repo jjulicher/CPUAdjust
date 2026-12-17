@@ -9,18 +9,16 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-pub use canvas::{Framebuffer, BASE_WIN_H, BASE_WIN_W};
-pub use state::{ActiveTab, GuiEffect, NativeGuiState};
 #[cfg(test)]
 use canvas::TextBox;
+pub use canvas::{Framebuffer, BASE_WIN_H, BASE_WIN_W};
+pub use state::{ActiveTab, GuiEffect, NativeGuiState};
 #[cfg(test)]
 use state::{ClickRegion, UiAction};
 
 use crate::config::CpuAdjustConfig;
 use crate::server::{BackendClient, SystemSnapshot, DEFAULT_HTTP_ADDR};
-use crate::smu::{
-    apply_config, is_effective_root, ApplyResult, DirectApplyLockOutcome, RyzenSmu,
-};
+use crate::smu::{apply_config, is_effective_root, ApplyResult, DirectApplyLockOutcome, RyzenSmu};
 
 use canvas::{APP_ICON_64_ARGB, COL_BG_BASE, COL_BORDER};
 
@@ -371,9 +369,7 @@ pub fn run_gui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
     unsafe {
         let display = XOpenDisplay(ptr::null());
         if display.is_null() {
-            println!(
-                "[cpu-adjust] No X11 display detected; falling back to interactive TUI..."
-            );
+            println!("[cpu-adjust] No X11 display detected; falling back to interactive TUI...");
             return crate::tui::run_tui(smu, config_path);
         }
 
@@ -382,8 +378,8 @@ pub fn run_gui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
 
         let worker_smu = smu.clone();
         let worker_cfg_path = config_path.to_path_buf();
-        let worker_addr = std::env::var("CPU_ADJUST_ADDR")
-            .unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
+        let worker_addr =
+            std::env::var("CPU_ADJUST_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_string());
         let worker_spawn_res = thread::Builder::new()
             .name("cpu-adjust-gui-poller".to_string())
             .spawn(move || {
@@ -398,8 +394,7 @@ pub fn run_gui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                         Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                             break;
                         }
-                        Ok(WorkerCmd::RefreshNow)
-                        | Err(mpsc::RecvTimeoutError::Timeout) => {
+                        Ok(WorkerCmd::RefreshNow) | Err(mpsc::RecvTimeoutError::Timeout) => {
                             let snap = client.fetch_snapshot();
                             if msg_tx.send(WorkerMsg::Snapshot(snap)).is_err() {
                                 break;
@@ -613,13 +608,11 @@ pub fn run_gui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                                 needs_redraw = true;
                             }
                             0x002B | 0x003D | 0xFFAB => {
-                                gui_state.font_zoom =
-                                    (gui_state.font_zoom + 0.1).clamp(0.75, 1.65);
+                                gui_state.font_zoom = (gui_state.font_zoom + 0.1).clamp(0.75, 1.65);
                                 needs_redraw = true;
                             }
                             0x002D | 0xFFAD => {
-                                gui_state.font_zoom =
-                                    (gui_state.font_zoom - 0.1).clamp(0.75, 1.65);
+                                gui_state.font_zoom = (gui_state.font_zoom - 0.1).clamp(0.75, 1.65);
                                 needs_redraw = true;
                             }
                             0x0030 => {
@@ -704,8 +697,7 @@ pub fn run_gui(smu: &RyzenSmu, config_path: &Path) -> Result<(), String> {
                     Err(mpsc::TryRecvError::Disconnected) => {
                         if !worker_disconnected_reported {
                             worker_disconnected_reported = true;
-                            let err =
-                                "Error: GUI telemetry poller thread disconnected".to_string();
+                            let err = "Error: GUI telemetry poller thread disconnected".to_string();
                             gui_state.sticky_local_error = Some(err.clone());
                             gui_state.status_banner = err;
                             gui_state.status_is_err = true;
@@ -911,11 +903,7 @@ mod tests {
         let cfg = crate::config::CpuAdjustConfig::default();
         cfg.save_to_path(&cfg_path).unwrap();
 
-        let mut st = crate::server::DaemonSharedState::new(
-            smu,
-            cfg_path.clone(),
-            cfg,
-        );
+        let mut st = crate::server::DaemonSharedState::new(smu, cfg_path.clone(), cfg);
         let mut snap = st.collect_snapshot(true);
         snap.pstate.active = true;
         snap.smu_adv.active = true;
@@ -1134,7 +1122,10 @@ mod tests {
 
         // 4. Preset merges non-overlapping staged edits on other tabs (#31)
         gui.trigger_action(UiAction::StepGfxCo(-2)); // -5 - 2 = -7 staged on SMU Adv tab
-        assert_eq!(gui.trigger_action(UiAction::Preset("daily")), GuiEffect::SavedConfig);
+        assert_eq!(
+            gui.trigger_action(UiAction::Preset("daily")),
+            GuiEffect::SavedConfig
+        );
         let after_preset = crate::config::CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
         assert_eq!(after_preset.gfx_co_margin, Some(-7));
         assert_eq!(after_preset.all_core_offset, Some(-10));
@@ -1157,12 +1148,12 @@ mod tests {
         // 6. Damaged config can be replaced via confirm-click on Preset("stock") for ANY load failure:
         //    empty file, invalid UTF-8, oversized > 64 KiB, parse error, or cross-field validation error (#6, #10, #17)
         let damaged_payloads: Vec<Vec<u8>> = vec![
-            b"".to_vec(),                                                                 // 0-byte empty file
-            vec![0xFF, 0xFE, 0xFD, 0x00],                                                 // invalid UTF-8
-            format!("tctl_max_c = 85\n# {}\n", "A".repeat(70 * 1024)).into_bytes(),       // > 64 KiB
-            b"not_a_key_value_line\n".to_vec(),                                           // syntax/parse error
-            b"scaling_min_freq_mhz = 5000\nscaling_max_freq_mhz = 3000\n".to_vec(),       // cross-field validation error
-            b"tctl_max_c = 999\n".to_vec(),                                               // range validation error
+            b"".to_vec(),                 // 0-byte empty file
+            vec![0xFF, 0xFE, 0xFD, 0x00], // invalid UTF-8
+            format!("tctl_max_c = 85\n# {}\n", "A".repeat(70 * 1024)).into_bytes(), // > 64 KiB
+            b"not_a_key_value_line\n".to_vec(), // syntax/parse error
+            b"scaling_min_freq_mhz = 5000\nscaling_max_freq_mhz = 3000\n".to_vec(), // cross-field validation error
+            b"tctl_max_c = 999\n".to_vec(), // range validation error
         ];
         for payload in damaged_payloads {
             std::fs::write(&cfg_path, &payload).unwrap();
@@ -1263,11 +1254,7 @@ core_7 = -23
 
         let mut daemon_cfg = crate::config::CpuAdjustConfig::default();
         daemon_cfg.ppt_limit_w = Some(142);
-        let mut st = crate::server::DaemonSharedState::new(
-            smu,
-            spoofed_path.clone(),
-            daemon_cfg,
-        );
+        let mut st = crate::server::DaemonSharedState::new(smu, spoofed_path.clone(), daemon_cfg);
         let mut snap = st.collect_snapshot(true);
         snap.from_daemon = true;
         snap.config_path = spoofed_path.clone();
@@ -1566,10 +1553,17 @@ core_7 = -23
         assert!(!gui.per_core_co_supported());
 
         // Per-core controls and CPPC Tiered must not stage invalid per-core edits on 6C/CCD
-        assert_eq!(gui.trigger_action(UiAction::StepCore(0, -5)), GuiEffect::None);
+        assert_eq!(
+            gui.trigger_action(UiAction::StepCore(0, -5)),
+            GuiEffect::None
+        );
         assert!(!gui.has_staged_edits);
         assert!(!gui.status_is_err);
-        assert!(gui.status_banner.contains("All Cores"), "got: {}", gui.status_banner);
+        assert!(
+            gui.status_banner.contains("All Cores"),
+            "got: {}",
+            gui.status_banner
+        );
 
         assert_eq!(
             gui.trigger_action(UiAction::ToggleCoreCo(0)),
@@ -1581,14 +1575,21 @@ core_7 = -23
             gui.trigger_action(UiAction::Preset("cppc_tiered")),
             GuiEffect::None
         );
-        assert!(gui.status_banner.contains("All Cores"), "got: {}", gui.status_banner);
+        assert!(
+            gui.status_banner.contains("All Cores"),
+            "got: {}",
+            gui.status_banner
+        );
 
         let mut fb = Framebuffer::new(BASE_WIN_W, BASE_WIN_H);
         gui.render(&mut fb);
         assert_valid_non_overlapping_regions(&gui.regions, BASE_WIN_W, BASE_WIN_H);
 
         // Adjusting All-Core CO and saving must auto-reset the stale 7700X config and save cleanly
-        assert_eq!(gui.trigger_action(UiAction::StepAllCores(-10)), GuiEffect::None);
+        assert_eq!(
+            gui.trigger_action(UiAction::StepAllCores(-10)),
+            GuiEffect::None
+        );
         assert!(gui.has_staged_edits);
         assert_eq!(gui.commit_staged(), GuiEffect::SavedConfig);
 
