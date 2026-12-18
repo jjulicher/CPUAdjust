@@ -2321,26 +2321,78 @@ pub(crate) mod test_support {
 		}
 	}
 
-	pub fn unique_temp_dir(label: &str) -> TempDir {
-		STALE_TMP_CLEANUP.call_once(|| {
-			let my_pid_prefix = format!("_{}_", std::process::id());
-			if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
-				for entry in entries.flatten() {
-					if let Some(name) = entry.file_name().to_str() {
-						if name.starts_with("cpu_adjust_test_") && !name.contains(&my_pid_prefix) {
-							let _ = fs::remove_dir_all(entry.path());
-						}
-					}
-				}
-			}
-		});
+	const TEST_DIR_PREFIX: &str = "cpu_adjust_test_";
 
-		let nanos = SystemTime::now()
+	/// A dead owner alone is not proof a dir is abandoned: a run in another PID namespace
+	/// sharing this temp dir (container, sandbox) looks dead from here. No test run lasts
+	/// anywhere near this long, so an old *and* ownerless dir is safe to remove.
+	const STALE_TEST_DIR_MIN_AGE_NANOS: u128 = 60 * 60 * 1_000_000_000;
+
+	fn all_digits(s: &str) -> bool {
+		!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+	}
+
+	/// Extracts `(owner_pid, created_nanos)` from a `cpu_adjust_test_<label>_<pid>_<nanos>`
+	/// name. The label may itself contain underscores, so fields are read from the right.
+	fn parse_test_dir_name(name: &str) -> Option<(u32, u128)> {
+		let rest = name.strip_prefix(TEST_DIR_PREFIX)?;
+		let mut parts = rest.rsplitn(3, '_');
+		let nanos = parts.next()?;
+		let pid = parts.next()?;
+		parts.next()?;
+		if !all_digits(nanos) || !all_digits(pid) {
+			return None;
+		}
+		Some((pid.parse().ok()?, nanos.parse().ok()?))
+	}
+
+	/// Linux-only and namespace-local: a PID from another PID namespace, or one hidden by
+	/// `hidepid`, reads as dead here, which is why removal also needs the age floor.
+	fn pid_is_alive(pid: u32) -> bool {
+		Path::new("/proc").join(pid.to_string()).exists()
+	}
+
+	fn now_nanos() -> u128 {
+		SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.map(|d| d.as_nanos())
-			.unwrap_or(0);
+			.unwrap_or(0)
+	}
+
+	/// Removes test dirs left behind by test processes that were killed (Ctrl-C, SIGKILL)
+	/// before `TempDir` could drop. A dir whose owner may still be running belongs to a
+	/// concurrent `cargo test` (another worktree, say), and deleting it would fail that
+	/// run, so only dirs that are both ownerless and old are removed. Unparsable names and
+	/// non-directories (including symlinks) are left alone.
+	fn remove_stale_test_dirs(tmp_root: &Path, now_nanos: u128, is_alive: impl Fn(u32) -> bool) {
+		let Ok(entries) = fs::read_dir(tmp_root) else {
+			return;
+		};
+		for entry in entries.flatten() {
+			let name = entry.file_name();
+			let Some((pid, created_nanos)) = name.to_str().and_then(parse_test_dir_name) else {
+				continue;
+			};
+			let old_enough =
+				now_nanos.saturating_sub(created_nanos) >= STALE_TEST_DIR_MIN_AGE_NANOS;
+			if old_enough
+				&& !is_alive(pid)
+				&& entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+			{
+				let _ = fs::remove_dir_all(entry.path());
+			}
+		}
+	}
+
+	pub fn unique_temp_dir(label: &str) -> TempDir {
+		STALE_TMP_CLEANUP.call_once(|| {
+			remove_stale_test_dirs(&std::env::temp_dir(), now_nanos(), pid_is_alive);
+		});
+
+		let nanos = now_nanos();
 		let dir = std::env::temp_dir().join(format!(
-			"cpu_adjust_test_{}_{}_{}",
+			"{}{}_{}_{}",
+			TEST_DIR_PREFIX,
 			label,
 			std::process::id(),
 			nanos
@@ -2531,6 +2583,80 @@ pub(crate) mod test_support {
 			populate_fake_sysfs_with_ccd_layout(root, &[&ccd0], false, codename)
 		} else {
 			populate_fake_sysfs_with_ccd_layout(root, &[&ccd0, &ccd1], false, codename)
+		}
+	}
+
+	mod cleanup_tests {
+		use super::*;
+
+		// Above the kernel's largest possible pid_max (2^22), so never a running process.
+		const NEVER_A_LIVE_PID: u32 = 4_194_305;
+		// Comfortably past the age floor; a fixed stamp keeps the test clock-independent.
+		const NOW_NANOS: u128 = 10 * STALE_TEST_DIR_MIN_AGE_NANOS;
+		const OLD_NANOS: u128 = NOW_NANOS - 2 * STALE_TEST_DIR_MIN_AGE_NANOS;
+		const RECENT_NANOS: u128 = NOW_NANOS - STALE_TEST_DIR_MIN_AGE_NANOS / 2;
+
+		#[test]
+		fn test_parse_test_dir_name_reads_fields_from_the_right() {
+			assert_eq!(
+				parse_test_dir_name("cpu_adjust_test_gui_save_none_1234_99"),
+				Some((1234, 99))
+			);
+			assert_eq!(
+				parse_test_dir_name("cpu_adjust_test_topo_2x8_12_5"),
+				Some((12, 5))
+			);
+			assert_eq!(
+				parse_test_dir_name("cpu_adjust_test_cfg_55_77"),
+				Some((55, 77))
+			);
+			assert_eq!(parse_test_dir_name("cpu_adjust_test_x_abc_1"), None);
+			assert_eq!(parse_test_dir_name("cpu_adjust_test_x_+12_1"), None);
+			assert_eq!(parse_test_dir_name("cpu_adjust_test_x_12_"), None);
+			assert_eq!(parse_test_dir_name("cpu_adjust_test_x_12_9z"), None);
+			assert_eq!(parse_test_dir_name("cpu_adjust_test_1234"), None);
+			assert_eq!(parse_test_dir_name("other_prefix_x_1234_5"), None);
+		}
+
+		#[test]
+		fn test_stale_cleanup_spares_dirs_of_running_or_recent_processes() {
+			// Runs against its own root so it never touches the real temp dir.
+			let root = unique_temp_dir("stale_cleanup_root");
+			let dir = |label: &str, pid: u32, nanos: u128| {
+				let d = root.join(format!("{}{}_{}_{}", TEST_DIR_PREFIX, label, pid, nanos));
+				fs::create_dir_all(d.join("sys")).unwrap();
+				d
+			};
+			let live_old = dir("live", 111, OLD_NANOS);
+			let dead_old = dir("dead", 222, OLD_NANOS);
+			// Looks dead (e.g. another PID namespace) but is too young to be abandoned.
+			let dead_recent = dir("recent", 222, RECENT_NANOS);
+			let unparsable = root.join("cpu_adjust_test_nopid");
+			let unrelated = root.join(format!("someone_else_222_{}", OLD_NANOS));
+			for d in [&unparsable, &unrelated] {
+				fs::create_dir_all(d).unwrap();
+			}
+			let dead_file = root.join(format!("{}f_222_{}", TEST_DIR_PREFIX, OLD_NANOS));
+			fs::write(&dead_file, "x").unwrap();
+
+			remove_stale_test_dirs(&root, NOW_NANOS, |pid| pid == 111);
+
+			assert!(live_old.exists(), "a running test's dir must survive");
+			assert!(!dead_old.exists(), "an old, ownerless dir must be removed");
+			assert!(dead_recent.exists(), "a recent dir must survive");
+			assert!(unparsable.exists());
+			assert!(unrelated.exists());
+			assert!(dead_file.exists(), "only directories are removed");
+
+			// Same rules with the real liveness check: this process and its parent (cargo
+			// or the shell, same user) are running for the whole test.
+			let mine = dir("mine", std::process::id(), OLD_NANOS);
+			let parent = dir("parent", std::os::unix::process::parent_id(), OLD_NANOS);
+			let gone = dir("gone", NEVER_A_LIVE_PID, OLD_NANOS);
+			remove_stale_test_dirs(&root, NOW_NANOS, pid_is_alive);
+			assert!(mine.exists());
+			assert!(parent.exists());
+			assert!(!gone.exists());
 		}
 	}
 }
