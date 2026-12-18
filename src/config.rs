@@ -2014,15 +2014,22 @@ impl CpuAdjustConfig {
 		self.apply_preset_for_cores(preset_id, num_cores)
 	}
 
-	/// Applies a named hardware preset using an explicit core count (for non-CPPC presets)
-	/// or real sysfs CPPC rankings (for `cppc_tiered`).
+	/// Applies a named hardware preset sized for `num_cores`.
+	///
+	/// `cppc_tiered` is refused here rather than falling back to the host's /sys: a core
+	/// count carries no CPPC rankings, and silently reading the real topology would let a
+	/// caller with an injected (or missing) sysfs root tier offsets from a different CPU.
+	/// Callers that have a topology directory use `apply_preset_from_sysfs` instead.
 	pub fn apply_preset_for_cores(
 		&mut self,
 		preset_id: &str,
 		num_cores: usize,
 	) -> Result<&'static str, String> {
 		if matches!(preset_id, "cppc_tiered" | "tiered") {
-			return self.apply_preset_from_sysfs(preset_id, Path::new("/sys/devices/system/cpu"));
+			return Err(
+				"Cannot apply cppc_tiered preset: CPPC preferred-core rankings are unavailable (no CPU topology directory)"
+					.to_string(),
+			);
 		}
 		let n = num_cores.clamp(1, 16);
 		let dummy_rankings = vec![0u32; n];
@@ -2551,6 +2558,49 @@ core_3 = -30
 		assert_eq!(legacy_compat.cpu_model.as_deref(), Some(cpu_9900x));
 		assert_eq!(legacy_compat.tctl_max_c, Some(88));
 		assert_eq!(legacy_compat.all_core_offset, Some(-10));
+	}
+
+	#[test]
+	fn test_cppc_tiered_preset_reads_rankings_only_from_the_given_cpu_root() {
+		use crate::smu::test_support::{populate_fake_sysfs, unique_temp_dir};
+
+		let root = unique_temp_dir("cfg_cppc_root");
+		let smu = populate_fake_sysfs(&root, 8, crate::smu::CODENAME_RAPHAEL);
+		// Baseline: rankings come from the injected root. Core 7 is made the sole gold core
+		// so this result can only come from the fake tree, not the test host's CPU.
+		let rank_path = smu.cpu_dir.join("cpu7/acpi_cppc/highest_perf");
+		assert!(rank_path.exists());
+		fs::write(rank_path, "200\n").unwrap();
+
+		let mut cfg = CpuAdjustConfig::default();
+		cfg.apply_preset_from_sysfs("cppc_tiered", &smu.cpu_dir)
+			.unwrap();
+		assert_eq!(
+			cfg.core_offsets,
+			vec![-15, -15, -15, -15, -12, -15, -12, -10]
+		);
+
+		// A bare core count carries no rankings: refuse, and leave the config untouched.
+		let before = cfg.clone();
+		for id in ["cppc_tiered", "tiered"] {
+			let err = cfg.apply_preset_for_cores(id, 8).unwrap_err();
+			// Only the new refusal says this; the old /sys fallback could not, whatever the host.
+			assert!(err.contains("no CPU topology directory"), "got: {}", err);
+			assert_eq!(cfg, before);
+		}
+		assert!(cfg.apply_preset("cppc_tiered").is_err());
+		assert_eq!(cfg, before);
+
+		// A root with no topology is an error too, never a fall-through to the host's /sys.
+		let missing = root.join("no_such_cpu_dir");
+		assert!(cfg
+			.apply_preset_from_sysfs("cppc_tiered", &missing)
+			.is_err());
+		assert_eq!(cfg, before);
+
+		// Presets that only need a core count are unaffected.
+		cfg.apply_preset_for_cores("daily", 8).unwrap();
+		assert_eq!(cfg.all_core_offset, Some(-10));
 	}
 
 	#[test]

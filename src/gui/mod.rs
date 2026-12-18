@@ -1303,6 +1303,50 @@ core_7 = -23
 	}
 
 	#[test]
+	fn test_gui_cppc_tiered_without_cpu_dir_never_falls_back_to_host_sysfs() {
+		let root = unique_temp_dir("gui_cppc_no_cpu_dir");
+		let smu = populate_fake_sysfs(&root, 8, CODENAME_RAPHAEL);
+		let cfg_path = root.join("config.toml");
+		crate::config::CpuAdjustConfig::default()
+			.save_to_path(&cfg_path)
+			.unwrap();
+
+		let mut st = crate::server::DaemonSharedState::new(
+			smu,
+			cfg_path.clone(),
+			crate::config::CpuAdjustConfig::default(),
+		);
+		let snap = st.collect_snapshot(true);
+		// A missing topology dir must not let cppc_tiered read the host's /sys instead.
+		let missing_cpu_dir = root.join("no_such_cpu_dir");
+		let mut gui =
+			NativeGuiState::from_snapshot_with_paths(snap, cfg_path.clone(), missing_cpu_dir);
+
+		gui.trigger_action(UiAction::Preset("cppc_tiered"));
+		assert!(gui.status_is_err, "got: {}", gui.status_banner);
+		assert!(
+			gui.status_banner.contains("no CPU topology directory"),
+			"got: {}",
+			gui.status_banner
+		);
+		let saved = crate::config::CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
+		assert!(
+			saved.core_offsets.is_empty(),
+			"no tiered offsets may be saved without rankings, got {:?}",
+			saved.core_offsets
+		);
+		assert_eq!(saved.tctl_max_c, None);
+
+		// Count-only presets still work with no topology directory.
+		assert_eq!(
+			gui.trigger_action(UiAction::Preset("daily")),
+			GuiEffect::SavedConfig
+		);
+		let saved = crate::config::CpuAdjustConfig::load_from_path(&cfg_path).unwrap();
+		assert_eq!(saved.all_core_offset, Some(-10));
+	}
+
+	#[test]
 	fn test_gui_permission_banner_formatting() {
 		use crate::config::{config_permission_hint_from, gui_permission_banner_from_hint};
 
