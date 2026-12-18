@@ -25,6 +25,9 @@ pub const MAX_HISTORY_POINTS: usize = 120;
 pub const MAX_HTTP_REQUEST_BYTES: usize = 8192;
 pub const MAX_HTTP_RESPONSE_BYTES: u64 = 256 * 1024;
 pub const MAX_CONCURRENT_HTTP_CLIENTS: usize = 16;
+/// Each CO readback is one 0xD5 SMU mailbox round-trip per core, and the margins only move when
+/// something writes them. Re-reading at the 1 s telemetry rate was pure mailbox traffic.
+pub const CO_MARGIN_REFRESH_INTERVAL_MS: u64 = 10_000;
 
 pub fn file_mtime(path: &Path) -> Option<SystemTime> {
 	std::fs::symlink_metadata(path)
@@ -757,6 +760,41 @@ fn ensure_boot_baseline(
 	}
 }
 
+/// Last per-core Curve Optimizer readback, so telemetry ticks only hit the SMU mailbox when the
+/// value could have changed or has gone stale.
+#[derive(Debug, Clone, Default)]
+pub struct CoMarginCache {
+	margins: Option<Vec<i16>>,
+	/// 0 means "never read" or "invalidated", so the next request always reads.
+	read_at_ms: u64,
+}
+
+impl CoMarginCache {
+	/// Returns cached margins, reading through `read` when `force` is set or the cache is stale.
+	/// A failed read is cached too: retrying every tick would put the mailbox traffic back.
+	pub fn get_or_refresh(
+		&mut self,
+		now_ms: u64,
+		force: bool,
+		read: impl FnOnce() -> Option<Vec<i16>>,
+	) -> Option<Vec<i16>> {
+		let stale = self.read_at_ms == 0
+			|| now_ms.saturating_sub(self.read_at_ms) >= CO_MARGIN_REFRESH_INTERVAL_MS;
+		if force || stale {
+			self.margins = read();
+			// max(1) keeps a read at time 0 (tests) from looking like "never read".
+			self.read_at_ms = now_ms.max(1);
+		}
+		self.margins.clone()
+	}
+
+	/// Forces the next request to read from the SMU, e.g. after a write or a driver reload.
+	pub fn invalidate(&mut self) {
+		self.margins = None;
+		self.read_at_ms = 0;
+	}
+}
+
 pub struct DaemonSharedState {
 	pub smu: RyzenSmu,
 	pub config_path: PathBuf,
@@ -780,6 +818,7 @@ pub struct DaemonSharedState {
 	pub last_applied_config: Option<CpuAdjustConfig>,
 	pub history: VecDeque<HistoryPoint>,
 	pub cached_snapshot: Option<SystemSnapshot>,
+	pub co_margin_cache: CoMarginCache,
 }
 
 impl DaemonSharedState {
@@ -889,6 +928,7 @@ impl DaemonSharedState {
 			last_applied_config,
 			history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
 			cached_snapshot: None,
+			co_margin_cache: CoMarginCache::default(),
 		}
 	}
 
@@ -919,6 +959,7 @@ impl DaemonSharedState {
 			self.boot_baseline.as_ref(),
 		);
 		self.last_applied_config = next_applied;
+		self.co_margin_cache.invalidate();
 		if let Some(ref applied_cfg) = self.last_applied_config {
 			if self.from_daemon {
 				BootBaseline::save_last_applied(&self.smu, applied_cfg);
@@ -967,8 +1008,12 @@ impl DaemonSharedState {
 		};
 		let pm_table = verified_opt.and_then(|v| v.read_pm_table().ok());
 		let live_margins_opt: Option<Vec<i16>> = if drv_loaded && self.smu.has_smu_privilege() {
-			verified_opt.and_then(|v| v.get_all_core_co_margins().ok())
+			self.co_margin_cache.get_or_refresh(now_ms(), false, || {
+				verified_opt.and_then(|v| v.get_all_core_co_margins().ok())
+			})
 		} else {
+			// Without the driver there is nothing to cache; read as soon as it comes back.
+			self.co_margin_cache.invalidate();
 			None
 		};
 
@@ -1188,6 +1233,7 @@ impl DaemonSharedState {
 			mut boot_baseline,
 			mut boot_baseline_checked,
 			mut last_applied_config,
+			mut co_margin_cache,
 		) = {
 			let st = state.lock().unwrap_or_else(|e| e.into_inner());
 			(
@@ -1211,6 +1257,7 @@ impl DaemonSharedState {
 				st.boot_baseline.clone(),
 				st.boot_baseline_checked,
 				st.last_applied_config.clone(),
+				st.co_margin_cache.clone(),
 			)
 		};
 
@@ -1538,30 +1585,41 @@ impl DaemonSharedState {
 			None
 		};
 		let mut pm_table = verified_opt.and_then(|v| v.read_pm_table().ok());
-		let mut live_margins_opt: Option<Vec<i16>> = if drv_loaded && smu.has_smu_privilege() {
-			verified_opt.and_then(|v| {
-				v.get_all_core_co_margins()
-					.or_else(|_| v.get_all_core_co_margins())
-					.ok()
-			})
-		} else {
-			None
-		};
 
-		// 4. Periodic drift correction owned by this single worker (Design Decision 2; Round 4 fixes #2, #3, #4, #5, #13, #14)
 		let now_for_drift = now_ms();
 		let poll_interval_ms = config
 			.poll_interval_secs
 			.clamp(5, 86_400)
 			.saturating_mul(1000);
-		if from_daemon
+		let drift_check_due = from_daemon
 			&& !did_apply_this_tick
 			&& !config_parse_error
 			&& apply_status == "ok"
 			&& drv_loaded
 			&& verified_opt.is_some()
-			&& now_for_drift.saturating_sub(last_drift_check_ms) >= poll_interval_ms
-		{
+			&& now_for_drift.saturating_sub(last_drift_check_ms) >= poll_interval_ms;
+
+		// A write this tick or a drift decision needs the SMU's current values, never the cache.
+		let mut live_margins_opt: Option<Vec<i16>> = if drv_loaded && smu.has_smu_privilege() {
+			co_margin_cache.get_or_refresh(
+				now_for_drift,
+				did_apply_this_tick || drift_check_due,
+				|| {
+					verified_opt.and_then(|v| {
+						v.get_all_core_co_margins()
+							.or_else(|_| v.get_all_core_co_margins())
+							.ok()
+					})
+				},
+			)
+		} else {
+			// Without the driver there is nothing to cache; read as soon as it comes back.
+			co_margin_cache.invalidate();
+			None
+		};
+
+		// 4. Periodic drift correction owned by this single worker (Design Decision 2; Round 4 fixes #2, #3, #4, #5, #13, #14)
+		if drift_check_due {
 			last_drift_check_ms = now_for_drift;
 			let mut drifted = false;
 
@@ -1589,7 +1647,10 @@ impl DaemonSharedState {
 						let num_cores = smu.num_cores();
 						if let Ok(Some(margin)) = config.uniform_effective_core_offset(num_cores) {
 							if let Some(verified) = verified_opt {
-								if let Err(e) = verified.set_all_core_co_margin(margin) {
+								let reassert = verified.set_all_core_co_margin(margin);
+								// The read above predates this write, so it must not count as fresh.
+								co_margin_cache.invalidate();
+								if let Err(e) = reassert {
 									applied_at_ms = now_for_drift;
 									apply_status = "error".to_string();
 									apply_errors = vec![format!(
@@ -1628,8 +1689,12 @@ impl DaemonSharedState {
 					apply_errors = limit_baseline.clamp_warnings.clone();
 					retry_count = 0;
 					next_retry_at_ms = 0;
-					live_margins_opt = verified_opt.and_then(|v| v.get_all_core_co_margins().ok());
+					live_margins_opt = co_margin_cache.get_or_refresh(now_for_drift, true, || {
+						verified_opt.and_then(|v| v.get_all_core_co_margins().ok())
+					});
 				} else {
+					// A failed apply may still have written some cores; don't keep showing the old values.
+					co_margin_cache.invalidate();
 					apply_status = "error".to_string();
 					apply_errors = res.errors;
 					retry_count = 1;
@@ -1786,6 +1851,7 @@ impl DaemonSharedState {
 		}
 		st.last_driver_loaded = last_driver_loaded;
 		st.last_drift_check_ms = last_drift_check_ms;
+		st.co_margin_cache = co_margin_cache;
 
 		if record_history {
 			let ts_ms = now_ms();
@@ -2008,6 +2074,7 @@ impl BackendClient {
 			st.apply_errors = res.errors.clone();
 		}
 		st.cached_snapshot = None;
+		st.co_margin_cache.invalidate();
 	}
 
 	fn raw_get_request(&self, path: &str) -> Result<(u16, String), String> {
@@ -3231,6 +3298,138 @@ mod tests {
 				.any(|(_, cmd, args)| *cmd == RSMU_SET_TCTL_MAX && args[0] == 79),
 			"expected RSMU_SET_TCTL_MAX(79) after driver appeared, got {:?}",
 			smu.recorded_commands()
+		);
+	}
+
+	#[test]
+	fn test_co_margin_cache_refresh_rules() {
+		let mut cache = CoMarginCache::default();
+		let mut reads = 0;
+		let mut read = |v: i16| {
+			reads += 1;
+			Some(vec![v; 8])
+		};
+
+		// Never read yet: reads even at time 0.
+		assert_eq!(
+			cache.get_or_refresh(0, false, || read(-10)),
+			Some(vec![-10; 8])
+		);
+		// Within the interval: served from cache.
+		let just_before = CO_MARGIN_REFRESH_INTERVAL_MS - 1;
+		assert_eq!(
+			cache.get_or_refresh(just_before, false, || read(-20)),
+			Some(vec![-10; 8])
+		);
+		// force wins over freshness.
+		assert_eq!(
+			cache.get_or_refresh(just_before, true, || read(-20)),
+			Some(vec![-20; 8])
+		);
+		// Stale after the interval.
+		let stale_at = just_before + CO_MARGIN_REFRESH_INTERVAL_MS;
+		assert_eq!(
+			cache.get_or_refresh(stale_at, false, || read(-30)),
+			Some(vec![-30; 8])
+		);
+		// invalidate() forces the next read.
+		cache.invalidate();
+		assert_eq!(
+			cache.get_or_refresh(stale_at, false, || read(-40)),
+			Some(vec![-40; 8])
+		);
+		assert_eq!(reads, 4);
+
+		// A failed read is cached, so a broken readback does not cost a mailbox sweep every tick.
+		let mut cache = CoMarginCache::default();
+		assert_eq!(cache.get_or_refresh(100, false, || None), None);
+		assert_eq!(cache.get_or_refresh(200, false, || Some(vec![-5; 8])), None);
+	}
+
+	#[test]
+	fn test_sampler_reads_co_margins_only_when_due_and_drift_still_sees_external_writes() {
+		use crate::smu::cmd::RSMU_GET_DLDO_PSM_MARGIN;
+
+		let root = unique_temp_dir("co_cadence");
+		let smu = populate_fake_sysfs(&root, 8, CODENAME_RAPHAEL);
+		let cfg_path = root.join("config.toml");
+		let mut cfg = CpuAdjustConfig::default();
+		// Long poll interval so drift checks only run when the test asks for one.
+		cfg.poll_interval_secs = 600;
+		cfg.all_core_offset = Some(-10);
+		cfg.save_to_path(&cfg_path).unwrap();
+
+		let state = Arc::new(Mutex::new(DaemonSharedState::new_with_mtime(
+			smu.clone(),
+			cfg_path.clone(),
+			CpuAdjustConfig::default(),
+			None,
+			true,
+			None,
+		)));
+		let co_reads = || {
+			smu.recorded_commands()
+				.iter()
+				.filter(|(_, op, _)| *op == RSMU_GET_DLDO_PSM_MARGIN)
+				.count()
+		};
+		let live_co = |snap: &SystemSnapshot| -> Vec<Option<i16>> {
+			snap.cores.iter().map(|c| c.live_co_opt).collect()
+		};
+
+		// Status must reflect a write immediately, not up to one refresh interval later.
+		let snap1 = DaemonSharedState::step_unlocked(&state, false);
+		assert_eq!(snap1.apply_status, "ok");
+		assert_eq!(live_co(&snap1), vec![Some(-10); 8]);
+
+		// With nothing written and a fresh cache, a tick must not cost any 0xD5 mailbox traffic.
+		smu.clear_recorded_commands();
+		let snap2 = DaemonSharedState::step_unlocked(&state, false);
+		assert_eq!(co_reads(), 0, "fresh cache must not touch the SMU mailbox");
+		assert_eq!(live_co(&snap2), vec![Some(-10); 8]);
+
+		// Something outside the daemon (another tool, firmware) can change CO; the cache may
+		// hide that only until it goes stale.
+		smu.verify().unwrap().set_core_co_margin(2, -30).unwrap();
+		state.lock().unwrap().co_margin_cache.read_at_ms =
+			now_ms().saturating_sub(CO_MARGIN_REFRESH_INTERVAL_MS + 1);
+		smu.clear_recorded_commands();
+		let snap3 = DaemonSharedState::step_unlocked(&state, false);
+		assert_eq!(co_reads(), 8, "stale cache must re-read every core once");
+		assert_eq!(live_co(&snap3)[2], Some(-30));
+
+		// A fresh cache that still matches the config while the SMU has drifted: only a
+		// direct readback can notice core 2, so this proves the drift check bypasses the cache.
+		{
+			let mut st = state.lock().unwrap();
+			st.co_margin_cache.margins = Some(vec![-10; 8]);
+			st.co_margin_cache.read_at_ms = now_ms();
+			st.last_drift_check_ms = now_ms().saturating_sub(600_001);
+		}
+		smu.verify().unwrap().set_core_co_margin(2, -35).unwrap();
+		let snap4 = DaemonSharedState::step_unlocked(&state, false);
+		assert_eq!(snap4.apply_status, "ok");
+		assert_eq!(
+			smu.verify().unwrap().get_all_core_co_margins().unwrap(),
+			vec![-10; 8],
+			"drift check must use a fresh readback, not the cached values"
+		);
+		assert_eq!(live_co(&snap4), vec![Some(-10); 8]);
+
+		// The cache is fresh again after snap4. A config edit must still show the new values on
+		// the very next tick, because that tick wrote them.
+		std::fs::write(
+			&cfg_path,
+			"poll_interval_secs = 600\nall_core_offset = -20\n",
+		)
+		.unwrap();
+		bump_file_mtime(&cfg_path, 2);
+		let snap5 = DaemonSharedState::step_unlocked(&state, false);
+		assert_eq!(snap5.apply_status, "ok");
+		assert_eq!(
+			live_co(&snap5),
+			vec![Some(-20); 8],
+			"a tick that applied config must re-read CO, not serve the cache"
 		);
 	}
 
