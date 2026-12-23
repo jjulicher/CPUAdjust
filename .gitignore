@@ -1,3 +1,5 @@
 /target/
 *.tmp.*
 .config.toml.tmp.*
+# Personal machine config; the tracked template is config.example.toml.
+/config.toml
